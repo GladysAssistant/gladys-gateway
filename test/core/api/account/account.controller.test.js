@@ -351,6 +351,67 @@ describe('POST /accounts/resubscribe', () => {
     const account = await TEST_DATABASE_INSTANCE.t_account.findOne('b2d23f66-487d-493f-8acb-9c8adb400def');
     expect(account).to.include({ stripe_subscription_id: 'sub_again', status: 'incomplete' });
   });
+
+  describe('of an account paused at the end of a trial without a card', () => {
+    const nockPausedSubscription = (status) => {
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .get('/v1/subscriptions')
+        .query({ customer: 'cus_paused', status: 'all', limit: '100' })
+        .reply(200, { object: 'list', data: [{ id: 'sub_paused', status: 'paused' }] });
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .get('/v1/subscriptions/sub_paused')
+        .reply(200, { id: 'sub_paused', status, latest_invoice: 'in_trial' });
+    };
+
+    beforeEach(async () => {
+      await TEST_DATABASE_INSTANCE.t_account.update('b2d23f66-487d-493f-8acb-9c8adb400def', {
+        stripe_customer_id: 'cus_paused',
+        stripe_subscription_id: 'sub_paused',
+        status: 'paused',
+      });
+      // the persistent mock of POST /v1/subscriptions has no status
+      nock.cleanAll();
+    });
+
+    it('should cancel the paused subscription before creating the new one', async () => {
+      nockPausedSubscription('paused');
+      const cancel = nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .delete('/v1/subscriptions/sub_paused')
+        .reply(200, { id: 'sub_paused', status: 'canceled', latest_invoice: 'in_trial' });
+      nock('https://api.stripe.com:443')
+        .post('/v1/subscriptions')
+        .reply(200, {
+          id: 'sub_again',
+          status: 'active',
+          current_period_end: Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60,
+        });
+
+      await request(TEST_BACKEND_APP)
+        .post('/accounts/resubscribe')
+        .set('Accept', 'application/json')
+        .set('Authorization', configTest.jwtAccessTokenDashboard)
+        .expect(200);
+
+      expect(cancel.isDone()).to.equal(true);
+      const account = await TEST_DATABASE_INSTANCE.t_account.findOne('b2d23f66-487d-493f-8acb-9c8adb400def');
+      expect(account).to.include({ stripe_subscription_id: 'sub_again', status: 'active' });
+    });
+
+    it('should not create a second subscription when the paused one was resumed in the meantime', async () => {
+      nockPausedSubscription('active');
+      const creation = nock('https://api.stripe.com:443').post('/v1/subscriptions').reply(200, { id: 'sub_again' });
+
+      await request(TEST_BACKEND_APP)
+        .post('/accounts/resubscribe')
+        .set('Accept', 'application/json')
+        .set('Authorization', configTest.jwtAccessTokenDashboard)
+        .expect(403);
+
+      expect(creation.isDone()).to.equal(false);
+      const account = await TEST_DATABASE_INSTANCE.t_account.findOne('b2d23f66-487d-493f-8acb-9c8adb400def');
+      expect(account).to.include({ stripe_subscription_id: 'sub_paused' });
+    });
+  });
 });
 
 describe('Billing actions of a user who is not admin', () => {

@@ -486,6 +486,26 @@ describe('DELETE /admin/api/accounts/:id', () => {
       await expectAccountUntouched();
     });
 
+    it('should keep the account of a customer who paid between the last read and the cancellation', async () => {
+      nockCustomerSubscriptions();
+      nockSubscription('paused');
+      // resuming invoiced the subscription: its latest invoice is not the one read before
+      const cancel = nockCancel(200, { id: 'sub_paused', status: 'canceled', latest_invoice: 'in_resume' });
+      const { telegramService } = TEST_SERVICES;
+      const originalSendAlert = telegramService.sendAlert;
+      const alerts = [];
+      telegramService.sendAlert = async (text) => alerts.push(text);
+      try {
+        await adminRequest('delete', `/admin/api/accounts/${ACCOUNT_WITH_STRIPE}`).expect(403);
+      } finally {
+        telegramService.sendAlert = originalSendAlert;
+      }
+      expect(cancel.isDone()).to.equal(true);
+      // the customer must be refunded: an alert says so, and the account is kept
+      expect(alerts.some((alert) => alert.includes('sub_paused') && alert.includes('refund'))).to.equal(true);
+      await expectAccountUntouched();
+    });
+
     it('should keep the account of a customer who resumed the subscription after a failed attempt', async () => {
       nockCustomerSubscriptions();
       nockSubscription('paused');

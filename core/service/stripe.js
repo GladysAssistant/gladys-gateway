@@ -12,6 +12,17 @@ function isSubscriptionRunning(subscription) {
   return RUNNING_SUBSCRIPTION_STATUSES.includes(subscription.status);
 }
 
+// The end of the current period of a subscription, in seconds. Recent Stripe API versions carry
+// it on the subscription items rather than on the subscription.
+function getSubscriptionPeriodEnd(subscription) {
+  return subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end || null;
+}
+
+// The id behind an expandable field of a Stripe object, expanded or not
+function getStripeId(field) {
+  return field && typeof field === 'object' ? field.id : field;
+}
+
 module.exports = function StripeService(logger) {
   if (process.env.STRIPE_SECRET_KEY) {
     stripe = Stripe(process.env.STRIPE_SECRET_KEY);
@@ -185,6 +196,37 @@ module.exports = function StripeService(logger) {
     return stripe.subscriptions.del(stripeSubscriptionId);
   }
 
+  /**
+   * Cancels the paused subscriptions among the given ones. Stripe pauses a trial that ends
+   * without a card, with no end: the customer can resume it from the customer portal at any
+   * time. Each one is read again right before: one resumed since is running, and is left alone.
+   * A resume landing between that read and the cancellation cannot be prevented, but it is
+   * detected: resuming invoices the subscription, so its latest invoice changes.
+   * Resolves with the ids of the subscriptions found running, and of those canceled after the
+   * customer paid for them.
+   */
+  async function cancelPausedSubscriptions(subscriptions) {
+    const result = { running: [], paidMeanwhile: [] };
+    const pausedSubscriptions = subscriptions.filter((subscription) => subscription.status === 'paused');
+    await Promise.mapSeries(pausedSubscriptions, async ({ id }) => {
+      const subscription = await stripe.subscriptions.retrieve(id);
+      if (isSubscriptionRunning(subscription)) {
+        result.running.push(id);
+        return;
+      }
+      if (subscription.status !== 'paused') {
+        return;
+      }
+      logger.info(`Canceling paused subscription ${id}`);
+      const canceledSubscription = await stripe.subscriptions.del(id);
+      if (getStripeId(canceledSubscription.latest_invoice) !== getStripeId(subscription.latest_invoice)) {
+        logger.warn(`Paused subscription ${id} was resumed and invoiced while being canceled`);
+        result.paidMeanwhile.push(id);
+      }
+    });
+    return result;
+  }
+
   async function getSubscriptionCurrentPeriodEnd(subscriptionId) {
     if (stripe === null) {
       logger.info('Stripe not enabled on this instance, resolving.');
@@ -194,8 +236,7 @@ module.exports = function StripeService(logger) {
 
     const subscription = await stripe.subscriptions.retrieve(subscriptionId);
 
-    // Recent Stripe API versions carry the period on the subscription items
-    return subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end;
+    return getSubscriptionPeriodEnd(subscription);
   }
 
   function verifyEvent(body, signature) {
@@ -253,6 +294,7 @@ module.exports = function StripeService(logger) {
     getSubscription,
     getAccountSubscriptions,
     getRunningSubscriptions,
+    cancelPausedSubscriptions,
     isSubscriptionRunning,
     getCustomer,
     addTaxRate,
@@ -260,3 +302,6 @@ module.exports = function StripeService(logger) {
     updateCustomerFromMonthlyToYearly,
   };
 };
+
+// Pure, so that it is also usable where no Stripe service is at hand
+module.exports.getSubscriptionPeriodEnd = getSubscriptionPeriodEnd;

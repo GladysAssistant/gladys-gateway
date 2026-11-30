@@ -8,7 +8,15 @@ const { normalizeEmail } = require('../../common/normalize-email');
 const { NotFoundError, ForbiddenError } = require('../../common/error');
 const { invalidateGoogleUsersCacheOfAccount } = require('../../common/google-users-cache');
 
-module.exports = function AdminModel(logger, db, redisClient, mailService, slackService, stripeService) {
+module.exports = function AdminModel(
+  logger,
+  db,
+  redisClient,
+  mailService,
+  slackService,
+  stripeService,
+  telegramService,
+) {
   const s3Client = new S3Client({
     forcePathStyle: false,
     endpoint: `https://${process.env.STORAGE_ENDPOINT}`,
@@ -94,18 +102,19 @@ module.exports = function AdminModel(logger, db, redisClient, mailService, slack
       // comes with a new subscription: the paused one is over either way). When Stripe fails,
       // nothing is changed and the next attempt cancels it, or finds it running and keeps the
       // account.
-      const pausedSubscriptions = subscriptions.filter((subscription) => subscription.status === 'paused');
-      await Promise.mapSeries(pausedSubscriptions, async ({ id }) => {
-        // read again right before canceling: never cancel a subscription resumed since the list
-        const subscription = await stripeService.getSubscription(id);
-        if (stripeService.isSubscriptionRunning(subscription)) {
-          throw new ForbiddenError('Cannot delete an active customer');
-        }
-        if (subscription.status === 'paused') {
-          logger.info(`Canceling paused subscription ${id} of account ${accountId} being deleted`);
-          await stripeService.cancelMonthlySubscription(id);
-        }
-      });
+      const { running, paidMeanwhile } = await stripeService.cancelPausedSubscriptions(subscriptions);
+      if (paidMeanwhile.length > 0) {
+        // resumed and paid between its last read and its cancellation: the customer paid for a
+        // subscription that is now canceled, the account is kept for them to be refunded
+        telegramService.sendAlert(
+          `⚠️ ${account.name} resumed the paused subscription ${paidMeanwhile.join(', ')} while it was ` +
+            `being canceled for the deletion of the account. The account is kept: refund the customer.`,
+        );
+        throw new ForbiddenError('A paused subscription was paid while being canceled, not deleting');
+      }
+      if (running.length > 0) {
+        throw new ForbiddenError('Cannot delete an active customer');
+      }
     }
     // Claim the account before anything irreversible happens: a re-subscription through
     // Stripe Checkout that re-linked the account to a new subscription in the meantime

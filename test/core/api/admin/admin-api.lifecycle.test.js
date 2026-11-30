@@ -51,7 +51,12 @@ describe('POST /admin/api/accounts/sync-stripe', () => {
     expect(response.body.accounts).to.have.lengthOf(1);
     const [result] = response.body.accounts;
     expect(result).to.include({ id: ACCOUNT_WITH_STRIPE, name: 'new-account-lost@gladysassistant.com', changed: true });
-    expect(result.before).to.deep.equal({ status: 'active', plan: 'plus', current_period_end: null });
+    expect(result.before).to.deep.equal({
+      status: 'active',
+      plan: 'plus',
+      current_period_end: null,
+      has_payment_method: false,
+    });
     expect(result.after).to.include({ status: 'canceled', plan: 'plus' });
     // no end date known anywhere: access ends now
     expect(new Date(result.after.current_period_end).getTime()).to.be.closeTo(Date.now(), 10000);
@@ -164,6 +169,58 @@ describe('POST /admin/api/accounts/sync-stripe', () => {
     // the plan is unknown on Stripe side: kept, the end of access already known is kept too
     expect(account).to.include({ status: 'canceled', plan: 'lite' });
     expect(new Date(account.current_period_end).getTime()).to.equal(accessEndedAt.getTime());
+  });
+
+  it('should fill has_payment_method and date it with the first payment method of the customer', async () => {
+    const periodEnd = Math.floor(Date.now() / 1000) + 20 * 24 * 3600;
+    const firstCreated = Math.floor(daysAgo(40).getTime() / 1000);
+    await TEST_DATABASE_INSTANCE.t_account.update(
+      { id: ACCOUNT_WITH_STRIPE },
+      {
+        stripe_customer_id: 'cus_with_cards',
+        stripe_subscription_id: 'sub_in_sync',
+        status: 'active',
+        current_period_end: new Date(periodEnd * 1000),
+      },
+    );
+    nockSubscription('sub_in_sync', {
+      status: 'active',
+      current_period_end: periodEnd,
+      items: { data: [{ price: { product: 'plus-product-id' } }] },
+    });
+    nock('https://api.stripe.com:443', { encodedQueryParams: true })
+      .get('/v1/customers/cus_with_cards/payment_methods')
+      .query(true)
+      .reply(200, {
+        object: 'list',
+        has_more: false,
+        data: [
+          { id: 'pm_recent', object: 'payment_method', created: firstCreated + 3600 },
+          { id: 'pm_first', object: 'payment_method', created: firstCreated },
+        ],
+      });
+    const response = await adminRequest('post', '/admin/api/accounts/sync-stripe').send({ execute: true }).expect(200);
+    expect(response.body).to.deep.include({ total: 1, checked: 1, changed: 1, errors: 0 });
+    expect(response.body.accounts[0].before).to.include({ has_payment_method: false });
+    expect(response.body.accounts[0].after).to.include({ status: 'active', has_payment_method: true });
+    const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
+    expect(account).to.include({ status: 'active', has_payment_method: true });
+    expect(new Date(account.payment_method_added_at).getTime()).to.equal(firstCreated * 1000);
+  });
+
+  it('should report an account whose payment methods cannot be listed and leave it alone', async () => {
+    await TEST_DATABASE_INSTANCE.t_account.update(
+      { id: ACCOUNT_WITH_STRIPE },
+      { stripe_customer_id: 'cus_stripe_down', status: 'past_due' },
+    );
+    nock('https://api.stripe.com:443', { encodedQueryParams: true })
+      .get('/v1/customers/cus_stripe_down/payment_methods')
+      .query(true)
+      .reply(500);
+    const response = await adminRequest('post', '/admin/api/accounts/sync-stripe').send({ execute: true }).expect(200);
+    expect(response.body).to.deep.include({ total: 1, checked: 0, changed: 0, errors: 1 });
+    const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
+    expect(account).to.include({ status: 'past_due', has_payment_method: false });
   });
 
   it('should return 422 with an invalid body', async () => {

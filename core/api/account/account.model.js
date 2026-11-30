@@ -203,6 +203,23 @@ module.exports = function AccountModel(
     }
   }
 
+  /**
+   * Records whether the Stripe customer of the account holds a payment method. The date of the
+   * first one is kept for good, even once that payment method is removed: it says when, in the
+   * trial, the customer decided to stay.
+   */
+  async function recordPaymentMethodState(accountId, hasPaymentMethod, addedAt) {
+    await db.query(
+      `
+        UPDATE t_account
+        SET has_payment_method = $2,
+          payment_method_added_at = CASE WHEN $2 THEN COALESCE(payment_method_added_at, $3) ELSE payment_method_added_at END
+        WHERE id = $1;
+      `,
+      [accountId, hasPaymentMethod, addedAt],
+    );
+  }
+
   async function createAccountFromStripeSession(session) {
     logger.info(
       `createAccountFromStripeSession: received checkout.session.completed (customer=${session.customer}, subscription=${session.subscription}, locale=${session.locale})`,
@@ -231,6 +248,9 @@ module.exports = function AccountModel(
     // await stripeService.addTaxRate(subscription.id);
 
     const email = normalizeEmail(customer.email);
+    // A card collected by Checkout becomes the default payment method of the subscription; a
+    // trial started without one has none
+    const hasPaymentMethod = Boolean(subscription.default_payment_method);
     const stripeProductId = subscription?.items?.data[0]?.price?.product;
     const plan = stripeProductId === process.env.STRIPE_LITE_PLAN_PRODUCT_ID ? 'lite' : 'plus';
 
@@ -289,6 +309,7 @@ module.exports = function AccountModel(
       );
       if (updatedAccount) {
         logger.info(`createAccountFromStripeSession: account ${existingAccount.id} successfully re-linked`);
+        await recordPaymentMethodState(updatedAccount.id, hasPaymentMethod, new Date());
 
         // existingAccount still holds the Stripe customer and subscription from before the
         // re-link: the checkout usually comes with a new Stripe customer
@@ -324,6 +345,8 @@ module.exports = function AccountModel(
       plan,
       // Kept for the emails sent while the account has no user yet (activation reminder)
       language,
+      has_payment_method: hasPaymentMethod,
+      payment_method_added_at: hasPaymentMethod ? new Date() : null,
     };
 
     const insertedAccount = await db.t_account.insert(newAccount);
@@ -678,6 +701,28 @@ module.exports = function AccountModel(
     }
   }
 
+  // A trial that ends without a payment method pauses the subscription, and Stripe never resumes
+  // it by itself when the customer adds a card afterwards (in the customer portal, from the
+  // "Gladys Plus suspended" notice): it is resumed here, charging the card just added.
+  async function resumeSubscriptionPausedWithoutPaymentMethod(account, paymentMethodId, email) {
+    if (!account.stripe_subscription_id) {
+      return;
+    }
+    const subscription = await stripeService.getSubscription(account.stripe_subscription_id);
+    if (subscription.status !== 'paused') {
+      return;
+    }
+    logger.info(
+      `Stripe Webhook : resuming the paused subscription ${subscription.id} of account ${account.id} with payment method ${paymentMethodId}`,
+    );
+    const resumedSubscription = await stripeService.resumePausedSubscription(subscription.id, paymentMethodId);
+    // customer.subscription.resumed follows, but the access comes back now when the card was charged
+    await applySubscriptionToAccount(account, resumedSubscription);
+    telegramService.sendAlert(
+      `Paused customer added a payment method, subscription resumed (status ${resumedSubscription.status}). Customer email = ${email}`,
+    );
+  }
+
   async function stripeEvent(body, signature) {
     const event = stripeService.verifyEvent(body, signature);
 
@@ -766,8 +811,8 @@ module.exports = function AccountModel(
       }
 
       // A trial that ends without a card pauses the subscription, which cuts the access, and
-      // the card added in the Stripe customer portal resumes it: Stripe announces both with
-      // customer.subscription.paused or customer.subscription.resumed, and with
+      // the card added afterwards resumes it (see payment_method.attached): Stripe announces
+      // both with customer.subscription.paused or customer.subscription.resumed, and with
       // customer.subscription.updated.
       case 'customer.subscription.updated':
       case 'customer.subscription.paused':
@@ -790,6 +835,31 @@ module.exports = function AccountModel(
         // paused subscription sends no further event.
         const subscription = await stripeService.getSubscription(event.data.object.id);
         await applySubscriptionToAccount(account, subscription);
+        break;
+      }
+
+      // A payment method saved on the customer, in the Stripe customer portal for example: the
+      // trials about to convert are the ones with a payment method. A subscription paused at the
+      // end of a trial without one is resumed with it.
+      case 'payment_method.attached': {
+        const paymentMethod = event.data.object;
+        const addedAt = paymentMethod.created ? new Date(paymentMethod.created * 1000) : new Date();
+        await recordPaymentMethodState(account.id, true, addedAt);
+        await resumeSubscriptionPausedWithoutPaymentMethod(account, paymentMethod.id, email);
+        break;
+      }
+
+      // Once detached, the payment method no longer has a customer: Stripe gives the one it had
+      // in previous_attributes. The customer may still hold other payment methods.
+      case 'payment_method.detached': {
+        const customerId = event.data.previous_attributes && event.data.previous_attributes.customer;
+        const detachedFromAccount = customerId ? await db.t_account.findOne({ stripe_customer_id: customerId }) : null;
+        if (!detachedFromAccount) {
+          logger.warn(`Stripe Webhook : payment method detached from unknown customer "${customerId}", ignoring.`);
+          break;
+        }
+        const paymentMethods = await stripeService.listCustomerPaymentMethods(customerId);
+        await recordPaymentMethodState(detachedFromAccount.id, paymentMethods.length > 0, null);
         break;
       }
 

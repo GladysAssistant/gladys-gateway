@@ -103,6 +103,7 @@ module.exports = function AdminAccountLifecycleModel(logger, db, stripeService, 
       status: account.status,
       plan: account.plan,
       current_period_end: toIsoString(account.current_period_end),
+      has_payment_method: account.has_payment_method,
     };
     const result = { id: account.id, name: account.name, before, after: before, changed: false };
     let subscription;
@@ -120,17 +121,41 @@ module.exports = function AdminAccountLifecycleModel(logger, db, stripeService, 
       subscriptionMissing = true;
       subscription = { status: 'canceled' };
     }
+    // The payment methods of the customer: the webhooks keep has_payment_method up to date, this
+    // fills it for the accounts created before it existed, and repairs a missed webhook
+    let paymentMethods = [];
+    if (account.stripe_customer_id) {
+      try {
+        paymentMethods = await stripeService.listCustomerPaymentMethods(account.stripe_customer_id);
+      } catch (e) {
+        if (e.code !== 'resource_missing') {
+          logger.warn(`syncWithStripe: unable to list the payment methods of ${account.stripe_customer_id}`);
+          logger.warn(e);
+          return { ...result, error: e.code || e.type || e.message || 'stripe_error' };
+        }
+      }
+    }
+    const hasPaymentMethod = paymentMethods.length > 0;
+    // The first payment method of the customer dates the account's, when it was never dated
+    const paymentMethodAddedAt =
+      account.payment_method_added_at ||
+      (hasPaymentMethod
+        ? new Date(Math.min(...paymentMethods.map((paymentMethod) => paymentMethod.created)) * 1000)
+        : null);
     const stripeProductId = subscription.items?.data?.[0]?.price?.product;
     const planOnStripe = stripeProductId === process.env.STRIPE_LITE_PLAN_PRODUCT_ID ? 'lite' : 'plus';
     const after = {
       status: subscription.status,
       plan: subscriptionMissing ? before.plan : planOnStripe,
       current_period_end: toIsoString(computeAccessEnd(account, subscription, now)),
+      has_payment_method: hasPaymentMethod,
     };
     const changed =
       after.status !== before.status ||
       after.plan !== before.plan ||
-      !sameInstant(after.current_period_end, before.current_period_end);
+      !sameInstant(after.current_period_end, before.current_period_end) ||
+      after.has_payment_method !== before.has_payment_method ||
+      !sameInstant(paymentMethodAddedAt, account.payment_method_added_at);
     if (changed && execute) {
       // The subscription id is part of the predicate: an account re-linked to a new
       // subscription in the meantime (re-subscription) must not receive the old values.
@@ -140,6 +165,8 @@ module.exports = function AdminAccountLifecycleModel(logger, db, stripeService, 
           status: after.status,
           plan: after.plan,
           current_period_end: after.current_period_end ? new Date(after.current_period_end) : null,
+          has_payment_method: after.has_payment_method,
+          payment_method_added_at: paymentMethodAddedAt,
         },
         { fields: ['id'] },
       );
@@ -156,9 +183,10 @@ module.exports = function AdminAccountLifecycleModel(logger, db, stripeService, 
 
   /**
    * Reconcile every account having a Stripe subscription with what Stripe holds: status,
-   * plan and end of access. Missed or unhandled webhooks (an account stuck in past_due after
-   * Stripe canceled the subscription for example) are repaired this way. Read-only unless
-   * execute is true. The report only lists the accounts that differ or could not be checked.
+   * plan, end of access, and whether the customer holds a payment method. Missed or unhandled
+   * webhooks (an account stuck in past_due after Stripe canceled the subscription for example)
+   * are repaired this way. Read-only unless execute is true. The report only lists the accounts
+   * that differ or could not be checked.
    */
   async function syncWithStripe(body) {
     const { execute } = validateJobBody(body);
@@ -166,7 +194,17 @@ module.exports = function AdminAccountLifecycleModel(logger, db, stripeService, 
     const accounts = await db.t_account.find(
       { 'stripe_subscription_id is not': null },
       {
-        fields: ['id', 'name', 'status', 'plan', 'current_period_end', 'stripe_subscription_id'],
+        fields: [
+          'id',
+          'name',
+          'status',
+          'plan',
+          'current_period_end',
+          'stripe_subscription_id',
+          'stripe_customer_id',
+          'has_payment_method',
+          'payment_method_added_at',
+        ],
         order: [{ field: 'created_at' }],
       },
     );

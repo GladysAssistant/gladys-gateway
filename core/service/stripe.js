@@ -23,9 +23,21 @@ function getStripeId(field) {
   return field && typeof field === 'object' ? field.id : field;
 }
 
+// The resume endpoint (POST /v1/subscriptions/:id/resume) is more recent than the version of
+// stripe-node in use: it is declared here the way the library declares its own methods.
+const SubscriptionResume = Stripe.StripeResource.extend({
+  path: 'subscriptions',
+  resume: Stripe.StripeResource.method({
+    method: 'POST',
+    path: '/{subscriptionExposedId}/resume',
+  }),
+});
+
 module.exports = function StripeService(logger) {
+  let subscriptionResume = null;
   if (process.env.STRIPE_SECRET_KEY) {
     stripe = Stripe(process.env.STRIPE_SECRET_KEY);
+    subscriptionResume = new SubscriptionResume(stripe);
   }
   async function createCustomer(email) {
     if (stripe === null) {
@@ -267,6 +279,26 @@ module.exports = function StripeService(logger) {
     });
   }
 
+  // The payment methods saved on a Stripe customer (cards, SEPA debits...), whatever their type
+  async function listCustomerPaymentMethods(stripeCustomerId) {
+    if (stripe === null) {
+      logger.info('Stripe not enabled on this instance, resolving.');
+      return [];
+    }
+    return stripe.customers.listPaymentMethods(stripeCustomerId, { limit: 100 }).autoPagingToArray({ limit: 1000 });
+  }
+
+  /**
+   * Resumes a subscription Stripe paused at the end of a trial without a payment method, charging
+   * the given one. Stripe never resumes it by itself when the customer adds a card: the
+   * subscription starts a new period right away, and is active once that first invoice is paid
+   * (a declined card leaves it paused, with the invoice open). Resolves with the subscription.
+   */
+  async function resumePausedSubscription(subscriptionId, paymentMethodId) {
+    await stripe.subscriptions.update(subscriptionId, { default_payment_method: paymentMethodId });
+    return subscriptionResume.resume(subscriptionId, { billing_cycle_anchor: 'now' });
+  }
+
   async function updateCustomerFromMonthlyToYearly(subscriptionId) {
     const subscription = await stripe.subscriptions.retrieve(subscriptionId);
     await stripe.subscriptions.update(subscription.id, {
@@ -300,6 +332,8 @@ module.exports = function StripeService(logger) {
     addTaxRate,
     createBillingPortalSession,
     updateCustomerFromMonthlyToYearly,
+    listCustomerPaymentMethods,
+    resumePausedSubscription,
   };
 };
 

@@ -86,7 +86,7 @@ Both answer `409` when another account (resp. active user) already has this emai
 
 ### Payment method on file
 
-`t_account.has_payment_method` says whether the Stripe customer of the account holds a payment method (the legacy card sources count too), and `t_account.payment_method_added_at` when the account had one for the first time (kept when it is removed, started over when the account subscribes again). The trials about to convert are the ones with a payment method:
+`t_account.has_payment_method` says whether the Stripe customer of the account holds a payment method (the legacy card sources count too), and `t_account.payment_method_added_at` when the account had one for the first time (kept when it is removed, started over when the account subscribes again). For the accounts filled by the sync below, that date is the creation of the oldest payment method the customer still holds: one removed before is not known, and a legacy card source carries no date. The trials about to convert are the ones with a payment method:
 
 ```sql
 SELECT has_payment_method, count(*) FROM t_account WHERE status = 'trialing' GROUP BY has_payment_method;

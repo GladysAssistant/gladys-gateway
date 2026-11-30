@@ -34,9 +34,10 @@ describe('stripeWebhook payment methods', () => {
 
   const paymentMethod = (id, created = secondsAgo(60)) => ({ id, object: 'payment_method', type: 'card', created });
 
-  const sendPaymentMethodAttached = (eventId, paymentMethodId, created) =>
+  const sendPaymentMethodAttached = (eventId, paymentMethodId, created, eventCreated = secondsAgo(1)) =>
     sendEvent({
       id: eventId,
+      created: eventCreated,
       type: 'payment_method.attached',
       data: { object: { ...paymentMethod(paymentMethodId, created), customer: CUSTOMER_ID } },
     });
@@ -121,20 +122,22 @@ describe('stripeWebhook payment methods', () => {
   });
 
   describe('payment_method.attached', () => {
-    it('should record the payment method of a trial and date it, without touching the subscription', async () => {
+    it('should record the payment method of a trial, dated when attached, without touching the subscription', async () => {
       await TEST_DATABASE_INSTANCE.t_account.update({ id: ACCOUNT_ID }, { status: 'trialing' });
-      const created = secondsAgo(60);
+      // a payment method created two days before it is attached to the customer
+      const created = secondsAgo(2 * 24 * 3600);
+      const attachedAt = secondsAgo(60);
       nockPaymentMethods([paymentMethod('pm_trial', created)]);
       const subscriptionRead = nockSubscription('trialing');
       const resume = nockResume('evt_trial').reply(200, resumedSubscription('active'));
 
-      await sendPaymentMethodAttached('evt_trial', 'pm_trial', created);
+      await sendPaymentMethodAttached('evt_trial', 'pm_trial', created, attachedAt);
 
       expect(subscriptionRead.isDone()).to.equal(true);
       expect(resume.isDone()).to.equal(false);
       const account = await getAccount();
       expect(account).to.include({ has_payment_method: true, status: 'trialing' });
-      expect(new Date(account.payment_method_added_at).getTime()).to.equal(created * 1000);
+      expect(new Date(account.payment_method_added_at).getTime()).to.equal(attachedAt * 1000);
     });
 
     it('should keep the date of the first payment method when another one is added', async () => {

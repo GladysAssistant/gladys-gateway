@@ -877,7 +877,8 @@ module.exports = function AccountModel(
       case 'payment_method.attached': {
         const paymentMethod = event.data.object;
         const paymentMethods = await stripeService.listCustomerPaymentMethods(paymentMethod.customer);
-        const addedAt = paymentMethod.created ? new Date(paymentMethod.created * 1000) : new Date();
+        // the time of the attachment: the payment method may have been created before
+        const addedAt = event.created ? new Date(event.created * 1000) : new Date();
         await recordPaymentMethodState(account.id, paymentMethods.length > 0, addedAt);
         if (paymentMethods.some((attached) => attached.id === paymentMethod.id)) {
           await resumeSubscriptionPausedWithoutPaymentMethod(account, paymentMethod.id, email, event.id);

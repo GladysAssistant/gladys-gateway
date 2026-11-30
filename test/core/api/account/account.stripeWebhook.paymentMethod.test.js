@@ -280,6 +280,18 @@ describe('stripeWebhook payment methods', () => {
       expect(account).to.include({ has_payment_method: true, status: 'canceled' });
     });
 
+    it('should record the payment method of an account that has no subscription, without reading any', async () => {
+      await TEST_DATABASE_INSTANCE.t_account.update({ id: ACCOUNT_ID }, { stripe_subscription_id: null });
+      nockPaymentMethods([paymentMethod('pm_no_subscription')]);
+      const subscriptionRead = nockSubscription('paused');
+
+      await sendPaymentMethodAttached('evt_no_subscription', 'pm_no_subscription', secondsAgo(10));
+
+      expect(subscriptionRead.isDone()).to.equal(false);
+      const account = await getAccount();
+      expect(account.has_payment_method).to.equal(true);
+    });
+
     it('should neither record nor charge a payment method already detached when the event is handled', async () => {
       await TEST_DATABASE_INSTANCE.t_account.update({ id: ACCOUNT_ID }, { status: 'paused' });
       nockPaymentMethods([]);
@@ -338,6 +350,20 @@ describe('stripeWebhook payment methods', () => {
       stripeApi().get(`/v1/customers/${CUSTOMER_ID}`).query(true).reply(200, { id: CUSTOMER_ID, deleted: true });
 
       await sendPaymentMethodDetached('evt_detached_deleted', 'pm_removed');
+
+      const account = await getAccount();
+      expect(account.has_payment_method).to.equal(false);
+    });
+
+    it('should record no payment method for a customer Stripe answers as deleted', async () => {
+      await TEST_DATABASE_INSTANCE.t_account.update({ id: ACCOUNT_ID }, { has_payment_method: true });
+      stripeApi()
+        .get(`/v1/customers/${CUSTOMER_ID}/payment_methods`)
+        .query(true)
+        .reply(200, { object: 'list', data: [paymentMethod('pm_left_behind')], has_more: false });
+      stripeApi().get(`/v1/customers/${CUSTOMER_ID}`).query(true).reply(200, { id: CUSTOMER_ID, deleted: true });
+
+      await sendPaymentMethodDetached('evt_detached_answered_deleted', 'pm_removed');
 
       const account = await getAccount();
       expect(account.has_payment_method).to.equal(false);

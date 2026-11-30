@@ -291,10 +291,6 @@ module.exports = function StripeService(logger) {
    * that no longer exists on Stripe has none.
    */
   async function listCustomerPaymentMethods(stripeCustomerId) {
-    if (stripe === null) {
-      logger.info('Stripe not enabled on this instance, resolving.');
-      return [];
-    }
     try {
       const [paymentMethods, customer] = await Promise.all([
         stripe.customers.listPaymentMethods(stripeCustomerId, { limit: 100 }).autoPagingToArray({ limit: 1000 }),

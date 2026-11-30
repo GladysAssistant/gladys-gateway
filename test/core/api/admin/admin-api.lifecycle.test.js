@@ -2,6 +2,7 @@ const request = require('supertest');
 const { expect } = require('chai');
 // eslint-disable-next-line import/no-extraneous-dependencies
 const nock = require('nock');
+const { setupPersistentNocks } = require('../../../tasks/nock');
 
 const ACCOUNT_WITH_USERS = 'b2d23f66-487d-493f-8acb-9c8adb400def';
 const ACCOUNT_WITH_STRIPE = 'be2b9666-5c72-451e-98f4-efca76ffef54';
@@ -257,6 +258,36 @@ describe('POST /admin/api/accounts/sync-stripe', () => {
       expect(response.body.accounts[0]).to.include({ id: ACCOUNT_WITH_STRIPE, resume: 'to_resume' });
       const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
       expect(account).to.include({ status: 'paused', has_payment_method: false });
+    });
+
+    it('should report, without resuming, a paused trial whose customer only holds a legacy card', async () => {
+      nock.cleanAll();
+      setupPersistentNocks();
+      nockSubscription('sub_paused', { customer: 'cus_paused', status: 'paused' });
+      nockPaymentMethods('cus_paused', [], [{ id: 'card_legacy', object: 'card', last4: '4242' }]);
+      const response = await adminRequest('post', '/admin/api/accounts/sync-stripe')
+        .send({ execute: true })
+        .expect(200);
+      expect(response.body.accounts[0]).to.include({ resume: 'no_usable_payment_method' });
+      const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
+      expect(account).to.include({ status: 'paused', has_payment_method: true });
+    });
+
+    it('should report a resume that Stripe refuses and still record the payment method', async () => {
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .get('/v1/subscriptions/sub_paused')
+        .query(true)
+        .reply(200, { id: 'sub_paused', customer: 'cus_paused', status: 'paused', latest_invoice: null });
+      nockCustomerSubscriptions('cus_paused', [{ id: 'sub_paused', status: 'paused' }]);
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .post('/v1/subscriptions/sub_paused')
+        .reply(500, { error: { type: 'api_error', message: 'Stripe is down' } });
+      const response = await adminRequest('post', '/admin/api/accounts/sync-stripe')
+        .send({ execute: true })
+        .expect(200);
+      expect(response.body.accounts[0].resume).to.match(/^error: /);
+      const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
+      expect(account).to.include({ status: 'paused', has_payment_method: true });
     });
 
     it('should resume it with its payment method when execute is true', async () => {

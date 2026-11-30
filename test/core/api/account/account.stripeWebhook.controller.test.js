@@ -1692,3 +1692,120 @@ describe('stripeWebhook customer.subscription.updated', () => {
     expect(account).to.have.property('stripe_subscription_id', 'sub');
   });
 });
+
+describe('stripeWebhook customer.subscription.paused and customer.subscription.resumed', () => {
+  const stripe = Stripe(process.env.STRIPE_SECRET_KEY);
+  const SUBSCRIPTION_ID = 'sub_trial_without_card';
+  const inThirtyDays = () => Math.round(Date.now() / 1000) + 30 * 24 * 60 * 60;
+
+  const sendSubscriptionEvent = (type, subscriptionId, status) => {
+    const stringEvent = JSON.stringify({
+      id: `evt_test_webhook_${type}`,
+      object: 'event',
+      type,
+      data: {
+        object: {
+          id: subscriptionId,
+          customer: 'cus',
+          status,
+          items: { data: [{ price: { product: 'plus-plan-id' } }] },
+        },
+      },
+    });
+    return request(TEST_BACKEND_APP)
+      .post('/stripe/webhook')
+      .set('Accept', 'application/json')
+      .set(
+        'stripe-signature',
+        stripe.webhooks.generateTestHeaderString({ payload: stringEvent, secret: process.env.STRIPE_ENDPOINT_SECRET }),
+      )
+      .set('Content-type', 'application/json')
+      .send(stringEvent)
+      .expect(200);
+  };
+
+  // The subscription as Stripe holds it when the webhook reads it again
+  const nockSubscription = (status, currentPeriodEnd) =>
+    nock('https://api.stripe.com:443', { encodedQueryParams: true })
+      .get(`/v1/subscriptions/${SUBSCRIPTION_ID}`)
+      .reply(200, {
+        id: SUBSCRIPTION_ID,
+        customer: 'cus',
+        status,
+        current_period_end: currentPeriodEnd,
+        items: { data: [{ price: { product: 'plus-plan-id' } }] },
+      });
+
+  beforeEach(async () => {
+    await TEST_DATABASE_INSTANCE.t_account.update(
+      { stripe_customer_id: 'cus' },
+      {
+        stripe_subscription_id: SUBSCRIPTION_ID,
+        status: 'trialing',
+        current_period_end: new Date(inThirtyDays() * 1000),
+      },
+    );
+  });
+
+  afterEach(() => {
+    nock.cleanAll();
+    setupPersistentNocks();
+  });
+
+  it('should cut the access when the trial ends without a card', async () => {
+    const stripeCall = nockSubscription('paused', inThirtyDays());
+    await sendSubscriptionEvent('customer.subscription.paused', SUBSCRIPTION_ID, 'paused');
+    expect(stripeCall.isDone()).to.equal(true);
+    const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ stripe_customer_id: 'cus' });
+    expect(account).to.have.property('status', 'paused');
+    expect(new Date(account.current_period_end).getTime()).to.be.at.most(Date.now());
+  });
+
+  it('should give the access back when the customer adds a card and resumes the subscription', async () => {
+    await TEST_DATABASE_INSTANCE.t_account.update(
+      { stripe_customer_id: 'cus' },
+      { status: 'paused', current_period_end: new Date() },
+    );
+    const periodEnd = inThirtyDays();
+    nockSubscription('active', periodEnd);
+    await sendSubscriptionEvent('customer.subscription.resumed', SUBSCRIPTION_ID, 'active');
+    const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ stripe_customer_id: 'cus' });
+    expect(account).to.have.property('status', 'active');
+    expect(new Date(account.current_period_end).getTime()).to.equal(periodEnd * 1000);
+  });
+
+  it('should read the end of the period on the subscription item with recent Stripe API versions', async () => {
+    await TEST_DATABASE_INSTANCE.t_account.update({ stripe_customer_id: 'cus' }, { status: 'paused' });
+    const periodEnd = inThirtyDays();
+    nock('https://api.stripe.com:443', { encodedQueryParams: true })
+      .get(`/v1/subscriptions/${SUBSCRIPTION_ID}`)
+      .reply(200, {
+        id: SUBSCRIPTION_ID,
+        customer: 'cus',
+        status: 'active',
+        items: { data: [{ current_period_end: periodEnd, price: { product: 'plus-plan-id' } }] },
+      });
+    await sendSubscriptionEvent('customer.subscription.resumed', SUBSCRIPTION_ID, 'active');
+    const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ stripe_customer_id: 'cus' });
+    expect(account).to.have.property('status', 'active');
+    expect(new Date(account.current_period_end).getTime()).to.equal(periodEnd * 1000);
+  });
+
+  it('should not lock out a customer who resumed the subscription before a late "paused" event', async () => {
+    await TEST_DATABASE_INSTANCE.t_account.update({ stripe_customer_id: 'cus' }, { status: 'active' });
+    // the event still carries the paused subscription, Stripe holds it active since
+    nockSubscription('active', inThirtyDays());
+    await sendSubscriptionEvent('customer.subscription.paused', SUBSCRIPTION_ID, 'paused');
+    const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ stripe_customer_id: 'cus' });
+    expect(account).to.have.property('status', 'active');
+  });
+
+  it('should ignore the pause of another subscription of the customer', async () => {
+    const stripeCall = nockSubscription('paused', inThirtyDays());
+    await sendSubscriptionEvent('customer.subscription.paused', 'sub_older', 'paused');
+    // the subscription linked to the account is not even read
+    expect(stripeCall.isDone()).to.equal(false);
+    const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ stripe_customer_id: 'cus' });
+    expect(account).to.include({ status: 'trialing', stripe_subscription_id: SUBSCRIPTION_ID });
+  });
+});

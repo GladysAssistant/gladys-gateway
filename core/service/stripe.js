@@ -148,27 +148,30 @@ module.exports = function StripeService(logger) {
   }
 
   /**
-   * Subscriptions still running for an account, whatever the database holds. The customer is
-   * checked as a whole when known (the account could have been re-subscribed on a newer
-   * subscription without the database being updated), the stored subscription otherwise.
-   * A customer or subscription that no longer exists on Stripe has no running subscription.
+   * Subscriptions of an account, whatever their status and whatever the database holds. The
+   * customer is checked as a whole when known (the account could have been re-subscribed on a
+   * newer subscription without the database being updated), the stored subscription otherwise.
+   * A customer or subscription that no longer exists on Stripe has no subscription.
    */
-  async function getRunningSubscriptions({ stripe_customer_id: customerId, stripe_subscription_id: subscriptionId }) {
+  async function getAccountSubscriptions({ stripe_customer_id: customerId, stripe_subscription_id: subscriptionId }) {
     if (stripe === null) {
       logger.info('Stripe not enabled on this instance, resolving.');
       return [];
     }
     try {
-      const subscriptions = customerId
-        ? await listCustomerSubscriptions(customerId)
-        : [await getSubscription(subscriptionId)];
-      return subscriptions.filter(isSubscriptionRunning);
+      return customerId ? await listCustomerSubscriptions(customerId) : [await getSubscription(subscriptionId)];
     } catch (e) {
       if (e.code === 'resource_missing') {
         return [];
       }
       throw e;
     }
+  }
+
+  // Subscriptions still running for an account (see getAccountSubscriptions)
+  async function getRunningSubscriptions(account) {
+    const subscriptions = await getAccountSubscriptions(account);
+    return subscriptions.filter(isSubscriptionRunning);
   }
 
   async function cancelMonthlySubscription(stripeSubscriptionId) {
@@ -245,6 +248,7 @@ module.exports = function StripeService(logger) {
     verifyEvent,
     getSubscriptionCurrentPeriodEnd,
     getSubscription,
+    getAccountSubscriptions,
     getRunningSubscriptions,
     isSubscriptionRunning,
     getCustomer,

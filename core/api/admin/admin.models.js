@@ -80,12 +80,16 @@ module.exports = function AdminModel(logger, db, redisClient, mailService, slack
     // Otherwise Stripe decides, not the database: a subscription still running (active,
     // trialing or being collected) protects the account, a canceled one does not even if
     // Stripe still exposes the period the customer never paid for.
+    let pausedSubscriptions = [];
     if (account.stripe_subscription_id || account.stripe_customer_id) {
       logger.info(`Trying to delete customer ${account.stripe_customer_id}`);
-      const runningSubscriptions = await stripeService.getRunningSubscriptions(account);
-      if (runningSubscriptions.length > 0) {
+      const subscriptions = await stripeService.getAccountSubscriptions(account);
+      if (subscriptions.some(stripeService.isSubscriptionRunning)) {
         throw new ForbiddenError('Cannot delete an active customer');
       }
+      // A trial that ended without a card leaves its subscription paused, with no end: the
+      // customer can resume it from the Stripe customer portal until it is canceled.
+      pausedSubscriptions = subscriptions.filter((subscription) => subscription.status === 'paused');
     }
     // Claim the account before anything irreversible happens: a re-subscription through
     // Stripe Checkout that re-linked the account to a new subscription in the meantime
@@ -105,6 +109,13 @@ module.exports = function AdminModel(logger, db, redisClient, mailService, slack
     // deleted users, so a re-subscription landing during the (long) backup deletion below can
     // create its fresh account and confirm its user without waiting for the rows to be gone.
     await db.t_user.update({ account_id: accountId }, { is_deleted: true });
+    // The paused subscriptions end with the account, once it is claimed: the customer must not
+    // be able to resume one and pay for an account that no longer exists. When Stripe fails,
+    // the deletion stops here, with the account claimed, and the next attempt cancels them.
+    await Promise.mapSeries(pausedSubscriptions, async (subscription) => {
+      logger.info(`Canceling paused subscription ${subscription.id} of deleted account ${accountId}`);
+      await stripeService.cancelMonthlySubscription(subscription.id);
+    });
     const backups = await db.t_backup.find({ account_id: accountId });
     // deleting backups
     logger.info(`Deleting from Storage ${backups.length} backups.`);

@@ -602,6 +602,44 @@ module.exports = function AccountModel(
     return accountUpdated;
   }
 
+  // The status, end of access and plan of an account come from its Stripe subscription
+  async function applySubscriptionToAccount(account, subscription) {
+    // Only the subscription linked to the account drives its status, like in
+    // customer.subscription.deleted. Otherwise, the end of another subscription of the
+    // customer (ignored there) is never applied, while its updates are: canceling the linked
+    // subscription and scheduling the cancellation of another one would set the account back
+    // to active for good.
+    if (subscription.id !== account.stripe_subscription_id) {
+      logger.warn(
+        `Stripe Webhook : subscription "${subscription.id}" updated but account ${account.id} is linked to "${account.stripe_subscription_id}", ignoring.`,
+      );
+      return;
+    }
+    const stripeProductId = subscription.items?.data[0]?.price?.product;
+    // Recent Stripe API versions carry the period on the subscription items
+    const periodEnd = subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end;
+    // Update status. The subscription id is part of the predicate: a re-subscription
+    // re-linking the account to a new subscription between the lookup of the account and this
+    // update must win.
+    const updatedAccounts = await db.t_account.update(
+      { id: account.id, stripe_subscription_id: subscription.id },
+      {
+        status: subscription.status,
+        current_period_end:
+          subscription.status === 'active' || subscription.status === 'trialing'
+            ? new Date(periodEnd * 1000)
+            : new Date(),
+        plan: stripeProductId === process.env.STRIPE_LITE_PLAN_PRODUCT_ID ? 'lite' : 'plus',
+      },
+      {
+        fields: ['id'],
+      },
+    );
+    if (updatedAccounts.length === 0) {
+      logger.warn(`Stripe Webhook : account ${account.id} was re-linked in the meantime, ignoring update.`);
+    }
+  }
+
   async function stripeEvent(body, signature) {
     const event = stripeService.verifyEvent(body, signature);
 
@@ -690,39 +728,26 @@ module.exports = function AccountModel(
       }
 
       case 'customer.subscription.updated': {
-        // Only the subscription linked to the account drives its status, like in
-        // customer.subscription.deleted below. Otherwise, the end of another subscription of
-        // the customer (ignored there) is never applied, while its updates are: canceling
-        // the linked subscription and scheduling the cancellation of another one would set
-        // the account back to active for good.
+        await applySubscriptionToAccount(account, event.data.object);
+        break;
+      }
+
+      // A trial that ends without a card pauses the subscription, which cuts the access, and
+      // the card added in the Stripe customer portal resumes it. Handled like
+      // customer.subscription.updated, so that the account follows both whichever of these
+      // events reaches the webhook. Stripe does not guarantee the order of the events and each
+      // carries the subscription as it was when sent: it is read again, so that a late
+      // "paused" never locks out a customer who has paid since.
+      case 'customer.subscription.paused':
+      case 'customer.subscription.resumed': {
         if (event.data.object.id !== account.stripe_subscription_id) {
           logger.warn(
-            `Stripe Webhook : subscription "${event.data.object.id}" updated but account ${account.id} is linked to "${account.stripe_subscription_id}", ignoring.`,
+            `Stripe Webhook : subscription "${event.data.object.id}" ${event.type} but account ${account.id} is linked to "${account.stripe_subscription_id}", ignoring.`,
           );
           break;
         }
-        const stripeProductId = event.data.object.items?.data[0]?.price?.product;
-        // Update status. The subscription id is part of the predicate: a re-subscription
-        // re-linking the account to a new subscription between the lookup above and this
-        // update must win.
-        const updatedAccounts = await db.t_account.update(
-          { id: account.id, stripe_subscription_id: event.data.object.id },
-          {
-            status: event.data.object.status,
-            current_period_end:
-              event.data.object.status === 'active' || event.data.object.status === 'trialing'
-                ? new Date(event.data.object.current_period_end * 1000)
-                : new Date(),
-            plan: stripeProductId === process.env.STRIPE_LITE_PLAN_PRODUCT_ID ? 'lite' : 'plus',
-          },
-          {
-            fields: ['id'],
-          },
-        );
-        if (updatedAccounts.length === 0) {
-          logger.warn(`Stripe Webhook : account ${account.id} was re-linked in the meantime, ignoring update.`);
-        }
-
+        const subscription = await stripeService.getSubscription(event.data.object.id);
+        await applySubscriptionToAccount(account, subscription);
         break;
       }
 

@@ -41,6 +41,8 @@ const ACCOUNT_PUBLIC_FIELDS = [
   'is_internal',
   'current_period_end',
   'deletion_warning_sent_at',
+  'has_payment_method',
+  'payment_method_added_at',
   'stripe_customer_id',
   'stripe_subscription_id',
   'created_at',
@@ -107,7 +109,8 @@ module.exports = function AdminAccountModel(logger, db, redisClient, stripeServi
     const likePattern = search ? toLikePattern(search) : null;
     const request = `
       SELECT
-        a.id, a.name, a.plan, a.status, a.is_internal, a.current_period_end, a.created_at, a.updated_at,
+        a.id, a.name, a.plan, a.status, a.is_internal, a.current_period_end, a.has_payment_method,
+        a.payment_method_added_at, a.created_at, a.updated_at,
         COUNT(u.id)::int AS user_count,
         COUNT(*) OVER()::int AS total_count
       FROM t_account a

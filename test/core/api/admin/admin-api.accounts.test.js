@@ -30,6 +30,28 @@ describe('GET /admin/api/accounts', () => {
     expect(account).to.not.have.property('stripe_portal_key');
   });
 
+  it('should say whether each account holds a payment method, and since when', async () => {
+    const addedAt = new Date('2026-11-20T10:00:00.000Z');
+    await TEST_DATABASE_INSTANCE.t_account.update(
+      { id: ACCOUNT_WITH_STRIPE },
+      { has_payment_method: true, payment_method_added_at: addedAt },
+    );
+    const response = await adminRequest('get', '/admin/api/accounts').expect(200);
+    expect(response.body.accounts.find((a) => a.id === ACCOUNT_WITH_STRIPE)).to.include({
+      has_payment_method: true,
+      payment_method_added_at: addedAt.toISOString(),
+    });
+    expect(response.body.accounts.find((a) => a.id === ACCOUNT_WITH_USERS)).to.include({
+      has_payment_method: false,
+      payment_method_added_at: null,
+    });
+    const details = await adminRequest('get', `/admin/api/accounts/${ACCOUNT_WITH_STRIPE}`).expect(200);
+    expect(details.body.account).to.include({
+      has_payment_method: true,
+      payment_method_added_at: addedAt.toISOString(),
+    });
+  });
+
   it('should not count revoked users', async () => {
     await TEST_DATABASE_INSTANCE.t_user.update({ id: '29770e0d-26a9-444e-91a1-f175c99a5218' }, { is_deleted: true });
     const response = await adminRequest('get', '/admin/api/accounts').expect(200);

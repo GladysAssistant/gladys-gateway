@@ -25,6 +25,11 @@ function getStripeId(field) {
 
 // The resume endpoint (POST /v1/subscriptions/:id/resume) is more recent than the version of
 // stripe-node in use: it is declared here the way the library declares its own methods.
+// stripe-node 8 sends no API version, so the default of the Stripe account applies, and the
+// parameters of this endpoint changed in 2026-09-30.endive (billing_cycle_anchor became an object,
+// and the default payment_behavior only finalizes the invoice, without charging it): the version
+// the request is written for is pinned on it.
+const RESUME_API_VERSION = '2026-11-18.endive';
 const SubscriptionResume = Stripe.StripeResource.extend({
   path: 'subscriptions',
   resume: Stripe.StripeResource.method({
@@ -279,24 +284,83 @@ module.exports = function StripeService(logger) {
     });
   }
 
-  // The payment methods saved on a Stripe customer (cards, SEPA debits...), whatever their type
+  /**
+   * The payment methods of a Stripe customer: its PaymentMethods (a card added in the customer
+   * portal or collected by Checkout, a SEPA debit...), and the legacy sources saved through
+   * PATCH /accounts/source, which the PaymentMethods API does not necessarily list. A customer
+   * that no longer exists on Stripe has none.
+   */
   async function listCustomerPaymentMethods(stripeCustomerId) {
     if (stripe === null) {
       logger.info('Stripe not enabled on this instance, resolving.');
       return [];
     }
-    return stripe.customers.listPaymentMethods(stripeCustomerId, { limit: 100 }).autoPagingToArray({ limit: 1000 });
+    try {
+      const [paymentMethods, customer] = await Promise.all([
+        stripe.customers.listPaymentMethods(stripeCustomerId, { limit: 100 }).autoPagingToArray({ limit: 1000 }),
+        stripe.customers.retrieve(stripeCustomerId, { expand: ['sources'] }),
+      ]);
+      if (customer.deleted) {
+        return [];
+      }
+      const listed = new Set(paymentMethods.map((paymentMethod) => paymentMethod.id));
+      const legacySources = ((customer.sources && customer.sources.data) || []).filter(
+        (source) => !listed.has(source.id),
+      );
+      return [...paymentMethods, ...legacySources];
+    } catch (e) {
+      if (e.code === 'resource_missing') {
+        return [];
+      }
+      throw e;
+    }
   }
 
   /**
    * Resumes a subscription Stripe paused at the end of a trial without a payment method, charging
-   * the given one. Stripe never resumes it by itself when the customer adds a card: the
-   * subscription starts a new period right away, and is active once that first invoice is paid
-   * (a declined card leaves it paused, with the invoice open). Resolves with the subscription.
+   * the given one: Stripe never resumes it by itself when the customer adds a card. The payment
+   * is attempted during the request (resume_on_payment_success): paid, the subscription is active
+   * and starts a new period now; declined, it stays paused with its invoice open, which a next
+   * payment method pays instead of resuming again.
+   *
+   * Every write carries an idempotency key derived from the given one (the id of the webhook event
+   * for example): a retry after a timeout never resumes nor charges twice.
+   *
+   * Resolves with { outcome, subscription }, the outcome being:
+   * - "resumed": the subscription as Stripe holds it afterwards (still paused if not paid);
+   * - "not_paused": nothing to do;
+   * - "other_subscription_running": the customer already has a running subscription (subscribed
+   *   again in the meantime), resuming would make them pay twice.
    */
-  async function resumePausedSubscription(subscriptionId, paymentMethodId) {
-    await stripe.subscriptions.update(subscriptionId, { default_payment_method: paymentMethodId });
-    return subscriptionResume.resume(subscriptionId, { billing_cycle_anchor: 'now' });
+  async function resumePausedSubscription(subscriptionId, paymentMethodId, idempotencyKey) {
+    const subscription = await stripe.subscriptions.retrieve(subscriptionId, { expand: ['latest_invoice'] });
+    if (subscription.status !== 'paused') {
+      return { outcome: 'not_paused', subscription };
+    }
+    const customerSubscriptions = await listCustomerSubscriptions(getStripeId(subscription.customer));
+    const otherSubscriptionRunning = customerSubscriptions.some(
+      (other) => other.id !== subscription.id && isSubscriptionRunning(other),
+    );
+    if (otherSubscriptionRunning) {
+      return { outcome: 'other_subscription_running', subscription };
+    }
+    const requestOptions = (step) => ({ idempotencyKey: `${idempotencyKey}-${step}` });
+    await stripe.subscriptions.update(
+      subscription.id,
+      { default_payment_method: paymentMethodId },
+      requestOptions('default-payment-method'),
+    );
+    const latestInvoice = subscription.latest_invoice;
+    if (latestInvoice && typeof latestInvoice === 'object' && latestInvoice.status === 'open') {
+      await stripe.invoices.pay(latestInvoice.id, { payment_method: paymentMethodId }, requestOptions('pay-invoice'));
+      return { outcome: 'resumed', subscription: await stripe.subscriptions.retrieve(subscription.id) };
+    }
+    const resumedSubscription = await subscriptionResume.resume(
+      subscription.id,
+      { billing_cycle_anchor: { type: 'now' }, payment_behavior: 'resume_on_payment_success' },
+      { apiVersion: RESUME_API_VERSION, ...requestOptions('resume') },
+    );
+    return { outcome: 'resumed', subscription: resumedSubscription };
   }
 
   async function updateCustomerFromMonthlyToYearly(subscriptionId) {

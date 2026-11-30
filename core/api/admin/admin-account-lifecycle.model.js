@@ -122,26 +122,57 @@ module.exports = function AdminAccountLifecycleModel(logger, db, stripeService, 
       subscription = { status: 'canceled' };
     }
     // The payment methods of the customer: the webhooks keep has_payment_method up to date, this
-    // fills it for the accounts created before it existed, and repairs a missed webhook
+    // fills it for the accounts created before it existed, and repairs a missed webhook. When
+    // they cannot be listed, the flag is left as it is and the rest is still repaired.
     let paymentMethods = [];
+    let paymentMethodsError = null;
     if (account.stripe_customer_id) {
       try {
         paymentMethods = await stripeService.listCustomerPaymentMethods(account.stripe_customer_id);
       } catch (e) {
-        if (e.code !== 'resource_missing') {
-          logger.warn(`syncWithStripe: unable to list the payment methods of ${account.stripe_customer_id}`);
+        logger.warn(`syncWithStripe: unable to list the payment methods of ${account.stripe_customer_id}`);
+        logger.warn(e);
+        paymentMethodsError = e.code || e.type || e.message || 'stripe_error';
+        paymentMethods = null;
+      }
+    }
+    const hasPaymentMethod = paymentMethods === null ? account.has_payment_method : paymentMethods.length > 0;
+    // The first payment method of the customer dates the account's, when it was never dated (a
+    // legacy card source carries no date)
+    const creationDates = (paymentMethods || [])
+      .map((paymentMethod) => paymentMethod.created)
+      .filter((created) => typeof created === 'number');
+    const paymentMethodAddedAt =
+      account.payment_method_added_at ||
+      (hasPaymentMethod && creationDates.length > 0 ? new Date(Math.min(...creationDates) * 1000) : null);
+    // A trial paused without a payment method whose customer added one since: the webhook resumes
+    // it from now on, this resumes the accounts stuck before it (or after a missed event), with
+    // the most recent payment method. Listed without execute, resumed (and charged) with it.
+    let resume = null;
+    if (subscription.status === 'paused' && hasPaymentMethod && paymentMethods !== null) {
+      const paymentMethod = paymentMethods.find((candidate) => candidate.object === 'payment_method');
+      if (!paymentMethod) {
+        resume = 'no_usable_payment_method';
+      } else if (!execute) {
+        resume = 'to_resume';
+      } else {
+        try {
+          const resumed = await stripeService.resumePausedSubscription(
+            subscription.id,
+            paymentMethod.id,
+            `sync-${subscription.id}-${paymentMethod.id}`,
+          );
+          resume = resumed.outcome;
+          if (resumed.outcome === 'resumed') {
+            subscription = resumed.subscription;
+          }
+        } catch (e) {
+          logger.warn(`syncWithStripe: unable to resume the paused subscription ${subscription.id} of ${account.id}`);
           logger.warn(e);
-          return { ...result, error: e.code || e.type || e.message || 'stripe_error' };
+          resume = `error: ${e.code || e.type || e.message || 'stripe_error'}`;
         }
       }
     }
-    const hasPaymentMethod = paymentMethods.length > 0;
-    // The first payment method of the customer dates the account's, when it was never dated
-    const paymentMethodAddedAt =
-      account.payment_method_added_at ||
-      (hasPaymentMethod
-        ? new Date(Math.min(...paymentMethods.map((paymentMethod) => paymentMethod.created)) * 1000)
-        : null);
     const stripeProductId = subscription.items?.data?.[0]?.price?.product;
     const planOnStripe = stripeProductId === process.env.STRIPE_LITE_PLAN_PRODUCT_ID ? 'lite' : 'plus';
     const after = {
@@ -178,7 +209,14 @@ module.exports = function AdminAccountLifecycleModel(logger, db, stripeService, 
         `syncWithStripe: account ${account.id} updated (${before.status}/${before.plan} -> ${after.status}/${after.plan})`,
       );
     }
-    return { ...result, after, changed, ...(subscriptionMissing ? { stripe_subscription_missing: true } : {}) };
+    return {
+      ...result,
+      after,
+      changed,
+      ...(subscriptionMissing ? { stripe_subscription_missing: true } : {}),
+      ...(paymentMethodsError ? { payment_methods_error: paymentMethodsError } : {}),
+      ...(resume ? { resume } : {}),
+    };
   }
 
   /**
@@ -214,13 +252,19 @@ module.exports = function AdminAccountLifecycleModel(logger, db, stripeService, 
     });
     const errors = results.filter((result) => result.error);
     const changed = results.filter((result) => result.changed);
+    const paymentMethodsErrors = results.filter((result) => result.payment_methods_error);
+    const pausedWithPaymentMethod = results.filter((result) => result.resume);
     return {
       execute,
       total: accounts.length,
       checked: results.length - errors.length,
       changed: changed.length,
       errors: errors.length,
-      accounts: results.filter((result) => result.changed || result.error),
+      payment_methods_errors: paymentMethodsErrors.length,
+      paused_with_payment_method: pausedWithPaymentMethod.length,
+      accounts: results.filter(
+        (result) => result.changed || result.error || result.payment_methods_error || result.resume,
+      ),
     };
   }
 

@@ -192,7 +192,8 @@ module.exports = function StripeService(logger) {
 
     const subscription = await stripe.subscriptions.retrieve(subscriptionId);
 
-    return subscription.current_period_end;
+    // Recent Stripe API versions carry the period on the subscription items
+    return subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end;
   }
 
   function verifyEvent(body, signature) {

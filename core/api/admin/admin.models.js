@@ -80,7 +80,6 @@ module.exports = function AdminModel(logger, db, redisClient, mailService, slack
     // Otherwise Stripe decides, not the database: a subscription still running (active,
     // trialing or being collected) protects the account, a canceled one does not even if
     // Stripe still exposes the period the customer never paid for.
-    let pausedSubscriptions = [];
     if (account.stripe_subscription_id || account.stripe_customer_id) {
       logger.info(`Trying to delete customer ${account.stripe_customer_id}`);
       const subscriptions = await stripeService.getAccountSubscriptions(account);
@@ -88,8 +87,25 @@ module.exports = function AdminModel(logger, db, redisClient, mailService, slack
         throw new ForbiddenError('Cannot delete an active customer');
       }
       // A trial that ended without a card leaves its subscription paused, with no end: the
-      // customer can resume it from the Stripe customer portal until it is canceled.
-      pausedSubscriptions = subscriptions.filter((subscription) => subscription.status === 'paused');
+      // customer can resume it from the Stripe customer portal, and pay for an account that no
+      // longer exists, until it is canceled. It is canceled before the account is claimed:
+      // resuming keeps the subscription id, so the claim below would not notice a customer who
+      // paid in the meantime (a re-subscription through Checkout, which the claim does notice,
+      // comes with a new subscription: the paused one is over either way). When Stripe fails,
+      // nothing is changed and the next attempt cancels it, or finds it running and keeps the
+      // account.
+      const pausedSubscriptions = subscriptions.filter((subscription) => subscription.status === 'paused');
+      await Promise.mapSeries(pausedSubscriptions, async ({ id }) => {
+        // read again right before canceling: never cancel a subscription resumed since the list
+        const subscription = await stripeService.getSubscription(id);
+        if (stripeService.isSubscriptionRunning(subscription)) {
+          throw new ForbiddenError('Cannot delete an active customer');
+        }
+        if (subscription.status === 'paused') {
+          logger.info(`Canceling paused subscription ${id} of account ${accountId} being deleted`);
+          await stripeService.cancelMonthlySubscription(id);
+        }
+      });
     }
     // Claim the account before anything irreversible happens: a re-subscription through
     // Stripe Checkout that re-linked the account to a new subscription in the meantime
@@ -109,13 +125,6 @@ module.exports = function AdminModel(logger, db, redisClient, mailService, slack
     // deleted users, so a re-subscription landing during the (long) backup deletion below can
     // create its fresh account and confirm its user without waiting for the rows to be gone.
     await db.t_user.update({ account_id: accountId }, { is_deleted: true });
-    // The paused subscriptions end with the account, once it is claimed: the customer must not
-    // be able to resume one and pay for an account that no longer exists. When Stripe fails,
-    // the deletion stops here, with the account claimed, and the next attempt cancels them.
-    await Promise.mapSeries(pausedSubscriptions, async (subscription) => {
-      logger.info(`Canceling paused subscription ${subscription.id} of deleted account ${accountId}`);
-      await stripeService.cancelMonthlySubscription(subscription.id);
-    });
     const backups = await db.t_backup.find({ account_id: accountId });
     // deleting backups
     logger.info(`Deleting from Storage ${backups.length} backups.`);

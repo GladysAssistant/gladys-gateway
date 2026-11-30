@@ -1800,6 +1800,31 @@ describe('stripeWebhook customer.subscription.paused and customer.subscription.r
     expect(account).to.have.property('status', 'active');
   });
 
+  it('should not lock out a customer who resumed the subscription before a late update carrying the pause', async () => {
+    await TEST_DATABASE_INSTANCE.t_account.update({ stripe_customer_id: 'cus' }, { status: 'active' });
+    // customer.subscription.updated is sent with the pause too, and can arrive late as well
+    const stripeCall = nockSubscription('active', inThirtyDays());
+    await sendSubscriptionEvent('customer.subscription.updated', SUBSCRIPTION_ID, 'paused');
+    expect(stripeCall.isDone()).to.equal(true);
+    const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ stripe_customer_id: 'cus' });
+    expect(account).to.have.property('status', 'active');
+  });
+
+  it('should read the end of the period on the subscription item on the charge that follows a resume', async () => {
+    await TEST_DATABASE_INSTANCE.t_account.update({ stripe_customer_id: 'cus' }, { status: 'active' });
+    const periodEnd = inThirtyDays();
+    nock('https://api.stripe.com:443', { encodedQueryParams: true })
+      .get(`/v1/subscriptions/${SUBSCRIPTION_ID}`)
+      .reply(200, {
+        id: SUBSCRIPTION_ID,
+        status: 'active',
+        items: { data: [{ current_period_end: periodEnd, price: { product: 'plus-plan-id' } }] },
+      });
+    await sendSubscriptionEvent('charge.succeeded', 'ch_after_resume');
+    const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ stripe_customer_id: 'cus' });
+    expect(new Date(account.current_period_end).getTime()).to.equal(periodEnd * 1000);
+  });
+
   it('should ignore the pause of another subscription of the customer', async () => {
     const stripeCall = nockSubscription('paused', inThirtyDays());
     await sendSubscriptionEvent('customer.subscription.paused', 'sub_older', 'paused');

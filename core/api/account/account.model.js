@@ -604,17 +604,6 @@ module.exports = function AccountModel(
 
   // The status, end of access and plan of an account come from its Stripe subscription
   async function applySubscriptionToAccount(account, subscription) {
-    // Only the subscription linked to the account drives its status, like in
-    // customer.subscription.deleted. Otherwise, the end of another subscription of the
-    // customer (ignored there) is never applied, while its updates are: canceling the linked
-    // subscription and scheduling the cancellation of another one would set the account back
-    // to active for good.
-    if (subscription.id !== account.stripe_subscription_id) {
-      logger.warn(
-        `Stripe Webhook : subscription "${subscription.id}" updated but account ${account.id} is linked to "${account.stripe_subscription_id}", ignoring.`,
-      );
-      return;
-    }
     const stripeProductId = subscription.items?.data[0]?.price?.product;
     // Recent Stripe API versions carry the period on the subscription items
     const periodEnd = subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end;
@@ -727,26 +716,31 @@ module.exports = function AccountModel(
         break;
       }
 
-      case 'customer.subscription.updated': {
-        await applySubscriptionToAccount(account, event.data.object);
-        break;
-      }
-
       // A trial that ends without a card pauses the subscription, which cuts the access, and
-      // the card added in the Stripe customer portal resumes it. Handled like
-      // customer.subscription.updated, so that the account follows both whichever of these
-      // events reaches the webhook. Stripe does not guarantee the order of the events and each
-      // carries the subscription as it was when sent: it is read again, so that a late
-      // "paused" never locks out a customer who has paid since.
+      // the card added in the Stripe customer portal resumes it: Stripe announces both with
+      // customer.subscription.paused or customer.subscription.resumed, and with
+      // customer.subscription.updated.
+      case 'customer.subscription.updated':
       case 'customer.subscription.paused':
       case 'customer.subscription.resumed': {
+        // Only the subscription linked to the account drives its status, like in
+        // customer.subscription.deleted below. Otherwise, the end of another subscription of
+        // the customer (ignored there) is never applied, while its updates are: canceling
+        // the linked subscription and scheduling the cancellation of another one would set
+        // the account back to active for good.
         if (event.data.object.id !== account.stripe_subscription_id) {
           logger.warn(
             `Stripe Webhook : subscription "${event.data.object.id}" ${event.type} but account ${account.id} is linked to "${account.stripe_subscription_id}", ignoring.`,
           );
           break;
         }
-        const subscription = await stripeService.getSubscription(event.data.object.id);
+        // Stripe does not guarantee the order of the events, and each one carries the
+        // subscription as it was when sent. A pause or a resume is applied from the subscription
+        // read again, so that a late "paused" never locks out a customer who has paid since.
+        const isPauseOrResume = event.type !== 'customer.subscription.updated' || event.data.object.status === 'paused';
+        const subscription = isPauseOrResume
+          ? await stripeService.getSubscription(event.data.object.id)
+          : event.data.object;
         await applySubscriptionToAccount(account, subscription);
         break;
       }

@@ -142,9 +142,11 @@ module.exports = function StripeService(logger) {
     return stripe.subscriptions.retrieve(stripeSubscriptionId);
   }
 
+  // Every page: a subscription missed on a later page could be running, or paused and resumable
   async function listCustomerSubscriptions(stripeCustomerId) {
-    const result = await stripe.subscriptions.list({ customer: stripeCustomerId, status: 'all', limit: 100 });
-    return result.data;
+    return stripe.subscriptions
+      .list({ customer: stripeCustomerId, status: 'all', limit: 100 })
+      .autoPagingToArray({ limit: 1000 });
   }
 
   /**

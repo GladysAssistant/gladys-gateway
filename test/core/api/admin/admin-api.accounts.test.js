@@ -440,6 +440,24 @@ describe('DELETE /admin/api/accounts/:id', () => {
       expect(await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE })).to.equal(null);
     });
 
+    it('should cancel a paused subscription listed on a later page', async function Test() {
+      this.timeout(5000);
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .get('/v1/subscriptions')
+        .query({ customer: 'cus_paused', status: 'all', limit: '100' })
+        .reply(200, { object: 'list', has_more: true, data: [{ id: 'sub_older', status: 'canceled' }] });
+      const secondPage = nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .get('/v1/subscriptions')
+        .query({ customer: 'cus_paused', status: 'all', limit: '100', starting_after: 'sub_older' })
+        .reply(200, { object: 'list', has_more: false, data: [{ id: 'sub_paused', status: 'paused' }] });
+      nockSubscription('paused');
+      const cancel = nockCancel(200, { id: 'sub_paused', status: 'canceled' });
+      await adminRequest('delete', `/admin/api/accounts/${ACCOUNT_WITH_STRIPE}`).expect(200);
+      expect(secondPage.isDone()).to.equal(true);
+      expect(cancel.isDone()).to.equal(true);
+      expect(await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE })).to.equal(null);
+    });
+
     it('should leave the account untouched and cancel on the next attempt when Stripe fails', async function Test() {
       this.timeout(5000);
       nockCustomerSubscriptions();

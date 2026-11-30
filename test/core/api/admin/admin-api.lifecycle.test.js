@@ -2,6 +2,7 @@ const request = require('supertest');
 const { expect } = require('chai');
 // eslint-disable-next-line import/no-extraneous-dependencies
 const nock = require('nock');
+const { setupPersistentNocks } = require('../../../tasks/nock');
 
 const ACCOUNT_WITH_USERS = 'b2d23f66-487d-493f-8acb-9c8adb400def';
 const ACCOUNT_WITH_STRIPE = 'be2b9666-5c72-451e-98f4-efca76ffef54';
@@ -51,7 +52,12 @@ describe('POST /admin/api/accounts/sync-stripe', () => {
     expect(response.body.accounts).to.have.lengthOf(1);
     const [result] = response.body.accounts;
     expect(result).to.include({ id: ACCOUNT_WITH_STRIPE, name: 'new-account-lost@gladysassistant.com', changed: true });
-    expect(result.before).to.deep.equal({ status: 'active', plan: 'plus', current_period_end: null });
+    expect(result.before).to.deep.equal({
+      status: 'active',
+      plan: 'plus',
+      current_period_end: null,
+      has_payment_method: false,
+    });
     expect(result.after).to.include({ status: 'canceled', plan: 'plus' });
     // no end date known anywhere: access ends now
     expect(new Date(result.after.current_period_end).getTime()).to.be.closeTo(Date.now(), 10000);
@@ -164,6 +170,154 @@ describe('POST /admin/api/accounts/sync-stripe', () => {
     // the plan is unknown on Stripe side: kept, the end of access already known is kept too
     expect(account).to.include({ status: 'canceled', plan: 'lite' });
     expect(new Date(account.current_period_end).getTime()).to.equal(accessEndedAt.getTime());
+  });
+
+  function nockPaymentMethods(customerId, paymentMethods, sources = []) {
+    nock('https://api.stripe.com:443', { encodedQueryParams: true })
+      .get(`/v1/customers/${customerId}/payment_methods`)
+      .query(true)
+      .reply(200, { object: 'list', has_more: false, data: paymentMethods });
+    nock('https://api.stripe.com:443', { encodedQueryParams: true })
+      .get(`/v1/customers/${customerId}`)
+      .query(true)
+      .reply(200, { id: customerId, sources: { object: 'list', has_more: false, data: sources } });
+  }
+
+  it('should fill has_payment_method and date it with the first payment method of the customer', async () => {
+    const periodEnd = Math.floor(Date.now() / 1000) + 20 * 24 * 3600;
+    const firstCreated = Math.floor(daysAgo(40).getTime() / 1000);
+    await TEST_DATABASE_INSTANCE.t_account.update(
+      { id: ACCOUNT_WITH_STRIPE },
+      {
+        stripe_customer_id: 'cus_with_cards',
+        stripe_subscription_id: 'sub_in_sync',
+        status: 'active',
+        current_period_end: new Date(periodEnd * 1000),
+      },
+    );
+    nockSubscription('sub_in_sync', {
+      status: 'active',
+      current_period_end: periodEnd,
+      items: { data: [{ price: { product: 'plus-product-id' } }] },
+    });
+    nockPaymentMethods('cus_with_cards', [
+      { id: 'pm_recent', object: 'payment_method', created: firstCreated + 3600 },
+      { id: 'pm_first', object: 'payment_method', created: firstCreated },
+    ]);
+    const response = await adminRequest('post', '/admin/api/accounts/sync-stripe').send({ execute: true }).expect(200);
+    expect(response.body).to.deep.include({ total: 1, checked: 1, changed: 1, errors: 0 });
+    expect(response.body.accounts[0].before).to.include({ has_payment_method: false });
+    expect(response.body.accounts[0].after).to.include({ status: 'active', has_payment_method: true });
+    const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
+    expect(account).to.include({ status: 'active', has_payment_method: true });
+    expect(new Date(account.payment_method_added_at).getTime()).to.equal(firstCreated * 1000);
+  });
+
+  it('should count a legacy card source, which carries no date', async () => {
+    nockPaymentMethods('cus_legacy', [], [{ id: 'card_legacy', object: 'card', last4: '4242' }]);
+    await TEST_DATABASE_INSTANCE.t_account.update({ id: ACCOUNT_WITH_STRIPE }, { stripe_customer_id: 'cus_legacy' });
+    await adminRequest('post', '/admin/api/accounts/sync-stripe').send({ execute: true }).expect(200);
+    const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
+    expect(account).to.include({ has_payment_method: true, payment_method_added_at: null });
+  });
+
+  it('should still repair the status when the payment methods cannot be listed, keeping the flag', async () => {
+    // the fixture subscription "sub" is canceled on Stripe while the account is past_due
+    await TEST_DATABASE_INSTANCE.t_account.update(
+      { id: ACCOUNT_WITH_STRIPE },
+      { stripe_customer_id: 'cus_stripe_down', status: 'past_due', has_payment_method: true },
+    );
+    nock('https://api.stripe.com:443', { encodedQueryParams: true })
+      .get('/v1/customers/cus_stripe_down/payment_methods')
+      .query(true)
+      .reply(500);
+    nock('https://api.stripe.com:443', { encodedQueryParams: true })
+      .get('/v1/customers/cus_stripe_down')
+      .query(true)
+      .reply(500);
+    const response = await adminRequest('post', '/admin/api/accounts/sync-stripe').send({ execute: true }).expect(200);
+    expect(response.body).to.deep.include({ total: 1, checked: 1, changed: 1, errors: 0, payment_methods_errors: 1 });
+    expect(response.body.accounts[0]).to.have.property('payment_methods_error');
+    const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
+    expect(account).to.include({ status: 'canceled', has_payment_method: true });
+  });
+
+  describe('paused trial whose customer added a card', () => {
+    beforeEach(async () => {
+      await TEST_DATABASE_INSTANCE.t_account.update(
+        { id: ACCOUNT_WITH_STRIPE },
+        { stripe_customer_id: 'cus_paused', stripe_subscription_id: 'sub_paused', status: 'paused' },
+      );
+      nockSubscription('sub_paused', { customer: 'cus_paused', status: 'paused' });
+      nockPaymentMethods('cus_paused', [{ id: 'pm_added', object: 'payment_method', created: 1764000000 }]);
+    });
+
+    it('should list it without execute, without touching it', async () => {
+      const response = await adminRequest('post', '/admin/api/accounts/sync-stripe').send({}).expect(200);
+      expect(response.body).to.deep.include({ paused_with_payment_method: 1 });
+      expect(response.body.accounts[0]).to.include({ id: ACCOUNT_WITH_STRIPE, resume: 'to_resume' });
+      const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
+      expect(account).to.include({ status: 'paused', has_payment_method: false });
+    });
+
+    it('should report, without resuming, a paused trial whose customer only holds a legacy card', async () => {
+      nock.cleanAll();
+      setupPersistentNocks();
+      nockSubscription('sub_paused', { customer: 'cus_paused', status: 'paused' });
+      nockPaymentMethods('cus_paused', [], [{ id: 'card_legacy', object: 'card', last4: '4242' }]);
+      const response = await adminRequest('post', '/admin/api/accounts/sync-stripe')
+        .send({ execute: true })
+        .expect(200);
+      expect(response.body.accounts[0]).to.include({ resume: 'no_usable_payment_method' });
+      const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
+      expect(account).to.include({ status: 'paused', has_payment_method: true });
+    });
+
+    it('should report a resume that Stripe refuses and still record the payment method', async () => {
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .get('/v1/subscriptions/sub_paused')
+        .query(true)
+        .reply(200, { id: 'sub_paused', customer: 'cus_paused', status: 'paused', latest_invoice: null });
+      nockCustomerSubscriptions('cus_paused', [{ id: 'sub_paused', status: 'paused' }]);
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .post('/v1/subscriptions/sub_paused')
+        .reply(500, { error: { type: 'api_error', message: 'Stripe is down' } });
+      const response = await adminRequest('post', '/admin/api/accounts/sync-stripe')
+        .send({ execute: true })
+        .expect(200);
+      expect(response.body.accounts[0].resume).to.match(/^error: /);
+      const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
+      expect(account).to.include({ status: 'paused', has_payment_method: true });
+    });
+
+    it('should resume it with its payment method when execute is true', async () => {
+      const periodEnd = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .get('/v1/subscriptions/sub_paused')
+        .query(true)
+        .reply(200, { id: 'sub_paused', customer: 'cus_paused', status: 'paused', latest_invoice: null });
+      nockCustomerSubscriptions('cus_paused', [{ id: 'sub_paused', status: 'paused' }]);
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .matchHeader('idempotency-key', 'sync-sub_paused-pm_added-default-payment-method')
+        .post('/v1/subscriptions/sub_paused', (body) => body.default_payment_method === 'pm_added')
+        .reply(200, { id: 'sub_paused', status: 'paused' });
+      const resume = nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .matchHeader('stripe-version', '2026-11-18.endive')
+        .post('/v1/subscriptions/sub_paused/resume')
+        .reply(200, {
+          id: 'sub_paused',
+          status: 'active',
+          items: { data: [{ current_period_end: periodEnd, price: { product: 'plus-product-id' } }] },
+        });
+      const response = await adminRequest('post', '/admin/api/accounts/sync-stripe')
+        .send({ execute: true })
+        .expect(200);
+      expect(resume.isDone()).to.equal(true);
+      expect(response.body.accounts[0]).to.include({ id: ACCOUNT_WITH_STRIPE, resume: 'resumed', changed: true });
+      const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
+      expect(account).to.include({ status: 'active', has_payment_method: true });
+      expect(new Date(account.current_period_end).getTime()).to.equal(periodEnd * 1000);
+    });
   });
 
   it('should return 422 with an invalid body', async () => {

@@ -203,6 +203,23 @@ module.exports = function AccountModel(
     }
   }
 
+  /**
+   * Records whether the Stripe customer of the account holds a payment method. The date of the
+   * first one is kept, even once that payment method is removed: it says when, in the trial, the
+   * customer decided to stay. It starts over when the account subscribes again.
+   */
+  async function recordPaymentMethodState(accountId, hasPaymentMethod, addedAt) {
+    await db.query(
+      `
+        UPDATE t_account
+        SET has_payment_method = $2,
+          payment_method_added_at = CASE WHEN $2 THEN COALESCE(payment_method_added_at, $3) ELSE payment_method_added_at END
+        WHERE id = $1;
+      `,
+      [accountId, hasPaymentMethod, addedAt],
+    );
+  }
+
   async function createAccountFromStripeSession(session) {
     logger.info(
       `createAccountFromStripeSession: received checkout.session.completed (customer=${session.customer}, subscription=${session.subscription}, locale=${session.locale})`,
@@ -231,6 +248,9 @@ module.exports = function AccountModel(
     // await stripeService.addTaxRate(subscription.id);
 
     const email = normalizeEmail(customer.email);
+    // A card collected by Checkout becomes the default payment method of the subscription; a
+    // trial started without one has none
+    const hasPaymentMethod = Boolean(subscription.default_payment_method);
     const stripeProductId = subscription?.items?.data[0]?.price?.product;
     const plan = stripeProductId === process.env.STRIPE_LITE_PLAN_PRODUCT_ID ? 'lite' : 'plus';
 
@@ -282,6 +302,9 @@ module.exports = function AccountModel(
           status: getCheckoutAccountStatus(subscription),
           plan,
           language,
+          // the payment method of the previous subscription, and its date, are not this one's
+          has_payment_method: hasPaymentMethod,
+          payment_method_added_at: hasPaymentMethod ? new Date() : null,
         },
         {
           fields: ['id', 'name', 'current_period_end', 'status', 'plan'],
@@ -324,6 +347,8 @@ module.exports = function AccountModel(
       plan,
       // Kept for the emails sent while the account has no user yet (activation reminder)
       language,
+      has_payment_method: hasPaymentMethod,
+      payment_method_added_at: hasPaymentMethod ? new Date() : null,
     };
 
     const insertedAccount = await db.t_account.insert(newAccount);
@@ -678,6 +703,56 @@ module.exports = function AccountModel(
     }
   }
 
+  // A trial that ends without a payment method pauses the subscription, and Stripe never resumes
+  // it by itself when the customer adds a card afterwards (in the customer portal, from the
+  // "Gladys Plus suspended" notice): it is resumed here, charging that card. Never fails the
+  // webhook: Stripe would replay the event for days, what cannot be done is left to an alert.
+  async function resumeSubscriptionPausedWithoutPaymentMethod(account, paymentMethodId, email, eventId) {
+    if (!account.stripe_subscription_id) {
+      return;
+    }
+    let result;
+    try {
+      result = await stripeService.resumePausedSubscription(account.stripe_subscription_id, paymentMethodId, eventId);
+    } catch (e) {
+      if (e.type === 'StripeCardError') {
+        // invoice.payment_failed follows, with its email to the customer
+        logger.info(
+          `Stripe Webhook : the card added by ${email} to resume ${account.stripe_subscription_id} was declined`,
+        );
+        return;
+      }
+      logger.warn(`Stripe Webhook : unable to resume the paused subscription ${account.stripe_subscription_id}`);
+      logger.warn(e);
+      telegramService.sendAlert(
+        `⚠️ ${email} added a payment method, but the paused subscription ${account.stripe_subscription_id} ` +
+          `could not be resumed: resume it in Stripe.`,
+      );
+      return;
+    }
+    if (result.outcome === 'other_subscription_running') {
+      telegramService.sendAlert(
+        `⚠️ ${email} added a payment method while another subscription of the customer is running: ` +
+          `the paused subscription ${account.stripe_subscription_id} was not resumed, please check.`,
+      );
+      return;
+    }
+    if (result.outcome !== 'resumed') {
+      return;
+    }
+    // customer.subscription.resumed follows, but the access comes back now when the card was charged
+    await applySubscriptionToAccount(account, result.subscription);
+    if (result.subscription.status === 'active') {
+      telegramService.sendAlert(
+        `Paused customer added a payment method, subscription resumed! Customer email = ${email}`,
+      );
+    } else {
+      logger.info(
+        `Stripe Webhook : ${account.stripe_subscription_id} of ${email} not paid on resume (status ${result.subscription.status})`,
+      );
+    }
+  }
+
   async function stripeEvent(body, signature) {
     const event = stripeService.verifyEvent(body, signature);
 
@@ -766,8 +841,8 @@ module.exports = function AccountModel(
       }
 
       // A trial that ends without a card pauses the subscription, which cuts the access, and
-      // the card added in the Stripe customer portal resumes it: Stripe announces both with
-      // customer.subscription.paused or customer.subscription.resumed, and with
+      // the card added afterwards resumes it (see payment_method.attached): Stripe announces
+      // both with customer.subscription.paused or customer.subscription.resumed, and with
       // customer.subscription.updated.
       case 'customer.subscription.updated':
       case 'customer.subscription.paused':
@@ -790,6 +865,39 @@ module.exports = function AccountModel(
         // paused subscription sends no further event.
         const subscription = await stripeService.getSubscription(event.data.object.id);
         await applySubscriptionToAccount(account, subscription);
+        break;
+      }
+
+      // A payment method saved on the customer, in the Stripe customer portal for example: the
+      // trials about to convert are the ones with a payment method. A subscription paused at the
+      // end of a trial without one is resumed with it.
+      // Both payment method events read the payment methods of the customer again rather than
+      // trusting the event: Stripe does not guarantee their order. A detach handled right while a
+      // new card is attached can still leave the flag behind, until the next sync-stripe.
+      case 'payment_method.attached': {
+        const paymentMethod = event.data.object;
+        const paymentMethods = await stripeService.listCustomerPaymentMethods(paymentMethod.customer);
+        // the time of the attachment: the payment method may have been created before
+        const addedAt = event.created ? new Date(event.created * 1000) : new Date();
+        await recordPaymentMethodState(account.id, paymentMethods.length > 0, addedAt);
+        if (paymentMethods.some((attached) => attached.id === paymentMethod.id)) {
+          await resumeSubscriptionPausedWithoutPaymentMethod(account, paymentMethod.id, email, event.id);
+        }
+        break;
+      }
+
+      // Once detached, the payment method no longer has a customer: Stripe gives the one it had
+      // in previous_attributes. The customer may still hold other payment methods. A customer
+      // deleted on Stripe holds none.
+      case 'payment_method.detached': {
+        const customerId = event.data.previous_attributes && event.data.previous_attributes.customer;
+        const detachedFromAccount = customerId ? await db.t_account.findOne({ stripe_customer_id: customerId }) : null;
+        if (!detachedFromAccount) {
+          logger.warn(`Stripe Webhook : payment method detached from unknown customer "${customerId}", ignoring.`);
+          break;
+        }
+        const paymentMethods = await stripeService.listCustomerPaymentMethods(customerId);
+        await recordPaymentMethodState(detachedFromAccount.id, paymentMethods.length > 0, null);
         break;
       }
 

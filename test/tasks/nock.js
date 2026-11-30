@@ -26,6 +26,17 @@ function setupPersistentNocks() {
       email: 'cus@cus.fr',
     })
     .persist();
+  // the fixture customer has no payment method, nor any legacy source
+  nock('https://api.stripe.com:443', { encodedQueryParams: true })
+    .get('/v1/customers/cus/payment_methods')
+    .query(true)
+    .reply(200, { object: 'list', data: [], has_more: false })
+    .persist();
+  nock('https://api.stripe.com:443', { encodedQueryParams: true })
+    .get('/v1/customers/cus')
+    .query(true)
+    .reply(200, { id: 'cus', email: 'cus@cus.fr', sources: { object: 'list', data: [], has_more: false } })
+    .persist();
   nock('https://api.stripe.com:443', { encodedQueryParams: true })
     .get('/v1/subscriptions/sub')
     .reply(200, {

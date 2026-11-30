@@ -2,6 +2,7 @@ const Joi = require('joi');
 const Promise = require('bluebird');
 const { NotFoundError, ForbiddenError, ValidationError, AlreadyExistError } = require('../../common/error');
 const { normalizeEmail } = require('../../common/normalize-email');
+const { getSubscriptionPeriodEnd } = require('../../service/stripe');
 const { invalidateGoogleUsersCacheOfAccount } = require('../../common/google-users-cache');
 const {
   adminListAccountsQuerySchema,
@@ -138,13 +139,12 @@ module.exports = function AdminAccountModel(logger, db, redisClient, stripeServi
     }
     try {
       const subscription = await stripeService.getSubscription(account.stripe_subscription_id);
+      const periodEnd = getSubscriptionPeriodEnd(subscription);
       return {
         subscription_id: subscription.id,
         status: subscription.status,
         cancel_at_period_end: subscription.cancel_at_period_end,
-        current_period_end: subscription.current_period_end
-          ? new Date(subscription.current_period_end * 1000).toISOString()
-          : null,
+        current_period_end: periodEnd ? new Date(periodEnd * 1000).toISOString() : null,
       };
     } catch (e) {
       // Stripe being down should not prevent the admin from seeing the account

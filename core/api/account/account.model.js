@@ -22,6 +22,7 @@ const { normalizeLanguage } = require('../../common/language');
 const { normalizeEmail } = require('../../common/normalize-email');
 const { instanceOfflineAlertSchema, gladysUserLinkSchema, resetUserTwoFactorSchema } = require('../../common/schema');
 const TwoFactorVerifier = require('../../common/two-factor');
+const { getSubscriptionPeriodEnd } = require('../../service/stripe');
 
 const ONE_DAY_IN_SECONDS = 24 * 60 * 60;
 const MAX_TRIAL_DAYS_FOR_EMAIL_LIST = 32;
@@ -179,6 +180,29 @@ module.exports = function AccountModel(
     });
   }
 
+  // A paused account that subscribes again keeps its paused subscription, which has no end: the
+  // customer could still resume it from the Stripe customer portal and pay twice. It is canceled
+  // (see stripeService.cancelPausedSubscriptions) without ever failing the new subscription the
+  // customer just paid for: what cannot be done automatically is left to an alert.
+  async function cancelPausedSubscriptionsAfterResubscription(previousAccount, email) {
+    try {
+      const subscriptions = await stripeService.getAccountSubscriptions(previousAccount);
+      const { running, paidMeanwhile } = await stripeService.cancelPausedSubscriptions(subscriptions);
+      if (running.length > 0 || paidMeanwhile.length > 0) {
+        telegramService.sendAlert(
+          `⚠️ ${email} subscribed again while resuming the previous paused subscription ` +
+            `${[...running, ...paidMeanwhile].join(', ')}: the customer may pay twice, please investigate.`,
+        );
+      }
+    } catch (e) {
+      logger.warn(`Unable to cancel the paused subscriptions of ${email} after a re-subscription`);
+      logger.warn(e);
+      telegramService.sendAlert(
+        `⚠️ ${email} subscribed again but the previous paused subscription could not be canceled: cancel it in Stripe.`,
+      );
+    }
+  }
+
   async function createAccountFromStripeSession(session) {
     logger.info(
       `createAccountFromStripeSession: received checkout.session.completed (customer=${session.customer}, subscription=${session.subscription}, locale=${session.locale})`,
@@ -254,7 +278,7 @@ module.exports = function AccountModel(
         {
           stripe_customer_id: customer.id,
           stripe_subscription_id: subscription.id,
-          current_period_end: new Date(subscription.current_period_end * 1000),
+          current_period_end: new Date(getSubscriptionPeriodEnd(subscription) * 1000),
           status: getCheckoutAccountStatus(subscription),
           plan,
           language,
@@ -265,6 +289,12 @@ module.exports = function AccountModel(
       );
       if (updatedAccount) {
         logger.info(`createAccountFromStripeSession: account ${existingAccount.id} successfully re-linked`);
+
+        // existingAccount still holds the Stripe customer and subscription from before the
+        // re-link: the checkout usually comes with a new Stripe customer
+        if (existingAccount.status === 'paused') {
+          await cancelPausedSubscriptionsAfterResubscription(existingAccount, email);
+        }
 
         logger.info(`createAccountFromStripeSession: sending welcome_back email to ${email} (lang=${language})`);
         await mailService.send({ email, language }, 'welcome_back', {
@@ -289,7 +319,7 @@ module.exports = function AccountModel(
       name: email,
       stripe_customer_id: customer.id,
       stripe_subscription_id: subscription.id,
-      current_period_end: new Date(subscription.current_period_end * 1000),
+      current_period_end: new Date(getSubscriptionPeriodEnd(subscription) * 1000),
       status: getCheckoutAccountStatus(subscription),
       plan,
       // Kept for the emails sent while the account has no user yet (activation reminder)
@@ -372,7 +402,7 @@ module.exports = function AccountModel(
     const toUpdate = {
       stripe_customer_id: customer.id,
       stripe_subscription_id: subscription.id,
-      current_period_end: new Date(subscription.current_period_end * 1000),
+      current_period_end: new Date(getSubscriptionPeriodEnd(subscription) * 1000),
     };
     // The updates of a subscription are only applied once it is linked to the account: the
     // first ones can reach the webhook before this write, its status is stored here
@@ -447,7 +477,7 @@ module.exports = function AccountModel(
       } else {
         card.canceled_at = null;
       }
-      card.current_period_end = new Date(subscription.current_period_end * 1000);
+      card.current_period_end = new Date(getSubscriptionPeriodEnd(subscription) * 1000);
     }
 
     return card;
@@ -570,8 +600,25 @@ module.exports = function AccountModel(
       {
         id: userWithAccount.account_id,
       },
-      { fields: ['id', 'stripe_customer_id'] },
+      { fields: ['id', 'name', 'status', 'stripe_customer_id', 'stripe_subscription_id'] },
     );
+
+    // A paused subscription has no end: the customer could still resume it from the Stripe
+    // customer portal, next to the new one on the same customer, and pay twice. It is canceled
+    // before the new one is created (see stripeService.cancelPausedSubscriptions).
+    if (account.status === 'paused') {
+      const subscriptions = await stripeService.getAccountSubscriptions(account);
+      const { running, paidMeanwhile } = await stripeService.cancelPausedSubscriptions(subscriptions);
+      if (paidMeanwhile.length > 0) {
+        telegramService.sendAlert(
+          `⚠️ ${account.name} resumed the paused subscription ${paidMeanwhile.join(', ')} while it was ` +
+            `being canceled to subscribe again: refund the customer.`,
+        );
+      }
+      if (running.length > 0 || paidMeanwhile.length > 0) {
+        throw new ForbiddenError('The paused subscription was resumed in the meantime');
+      }
+    }
 
     // contact stripe to save the subscription id
     let subscription = await stripeService.subscribeToMonthlyPlan(account.stripe_customer_id);
@@ -587,7 +634,7 @@ module.exports = function AccountModel(
 
     const toUpdate = {
       stripe_subscription_id: subscription.id,
-      current_period_end: new Date(subscription.current_period_end * 1000),
+      current_period_end: new Date(getSubscriptionPeriodEnd(subscription) * 1000),
     };
     // The updates of a subscription are only applied once it is linked to the account: the
     // first ones can reach the webhook before this write, its status is stored here
@@ -600,6 +647,35 @@ module.exports = function AccountModel(
     });
 
     return accountUpdated;
+  }
+
+  // The status, end of access and plan of an account come from its Stripe subscription
+  async function applySubscriptionToAccount(account, subscription) {
+    const stripeProductId = subscription.items?.data[0]?.price?.product;
+    const hasAccess = subscription.status === 'active' || subscription.status === 'trialing';
+    // Without access, the end of access is kept when it is already in the past, like in
+    // customer.subscription.deleted: the retention policy counts from it, and an event received
+    // later (a replay, an edit of the subscription in the dashboard) must not push it back.
+    const now = new Date();
+    const accessEndedAt =
+      account.current_period_end && new Date(account.current_period_end) < now ? account.current_period_end : now;
+    // Update status. The subscription id is part of the predicate: a re-subscription
+    // re-linking the account to a new subscription between the lookup of the account and this
+    // update must win.
+    const updatedAccounts = await db.t_account.update(
+      { id: account.id, stripe_subscription_id: subscription.id },
+      {
+        status: subscription.status,
+        current_period_end: hasAccess ? new Date(getSubscriptionPeriodEnd(subscription) * 1000) : accessEndedAt,
+        plan: stripeProductId === process.env.STRIPE_LITE_PLAN_PRODUCT_ID ? 'lite' : 'plus',
+      },
+      {
+        fields: ['id'],
+      },
+    );
+    if (updatedAccounts.length === 0) {
+      logger.warn(`Stripe Webhook : account ${account.id} was re-linked in the meantime, ignoring update.`);
+    }
   }
 
   async function stripeEvent(body, signature) {
@@ -689,7 +765,13 @@ module.exports = function AccountModel(
         break;
       }
 
-      case 'customer.subscription.updated': {
+      // A trial that ends without a card pauses the subscription, which cuts the access, and
+      // the card added in the Stripe customer portal resumes it: Stripe announces both with
+      // customer.subscription.paused or customer.subscription.resumed, and with
+      // customer.subscription.updated.
+      case 'customer.subscription.updated':
+      case 'customer.subscription.paused':
+      case 'customer.subscription.resumed': {
         // Only the subscription linked to the account drives its status, like in
         // customer.subscription.deleted below. Otherwise, the end of another subscription of
         // the customer (ignored there) is never applied, while its updates are: canceling
@@ -697,32 +779,17 @@ module.exports = function AccountModel(
         // the account back to active for good.
         if (event.data.object.id !== account.stripe_subscription_id) {
           logger.warn(
-            `Stripe Webhook : subscription "${event.data.object.id}" updated but account ${account.id} is linked to "${account.stripe_subscription_id}", ignoring.`,
+            `Stripe Webhook : subscription "${event.data.object.id}" ${event.type} but account ${account.id} is linked to "${account.stripe_subscription_id}", ignoring.`,
           );
           break;
         }
-        const stripeProductId = event.data.object.items?.data[0]?.price?.product;
-        // Update status. The subscription id is part of the predicate: a re-subscription
-        // re-linking the account to a new subscription between the lookup above and this
-        // update must win.
-        const updatedAccounts = await db.t_account.update(
-          { id: account.id, stripe_subscription_id: event.data.object.id },
-          {
-            status: event.data.object.status,
-            current_period_end:
-              event.data.object.status === 'active' || event.data.object.status === 'trialing'
-                ? new Date(event.data.object.current_period_end * 1000)
-                : new Date(),
-            plan: stripeProductId === process.env.STRIPE_LITE_PLAN_PRODUCT_ID ? 'lite' : 'plus',
-          },
-          {
-            fields: ['id'],
-          },
-        );
-        if (updatedAccounts.length === 0) {
-          logger.warn(`Stripe Webhook : account ${account.id} was re-linked in the meantime, ignoring update.`);
-        }
-
+        // Stripe does not guarantee the order of the events, and each one carries the
+        // subscription as it was when sent: it is read again, so that a late event never brings
+        // back a past state. A late "paused" would lock out a customer who has paid since, and a
+        // late "trialing" would give the access back to a paused account, for good since a
+        // paused subscription sends no further event.
+        const subscription = await stripeService.getSubscription(event.data.object.id);
+        await applySubscriptionToAccount(account, subscription);
         break;
       }
 

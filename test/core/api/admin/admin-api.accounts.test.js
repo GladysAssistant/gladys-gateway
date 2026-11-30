@@ -387,6 +387,141 @@ describe('DELETE /admin/api/accounts/:id', () => {
     expect(await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE })).to.equal(null);
   });
 
+  describe('with a subscription paused at the end of a trial without a card', () => {
+    const nockCustomerSubscriptions = () =>
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .get('/v1/subscriptions')
+        .query({ customer: 'cus_paused', status: 'all', limit: '100' })
+        .reply(200, {
+          object: 'list',
+          data: [
+            { id: 'sub_paused', status: 'paused' },
+            { id: 'sub_older', status: 'canceled' },
+          ],
+        });
+    // the subscription read again right before canceling it
+    const nockSubscription = (status) =>
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .get('/v1/subscriptions/sub_paused')
+        .reply(200, { id: 'sub_paused', status });
+    const nockCancel = (statusCode, body) =>
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .delete('/v1/subscriptions/sub_paused')
+        .reply(statusCode, body);
+    const expectAccountUntouched = async () => {
+      const account = await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE });
+      expect(account).to.have.property('is_deleted', false);
+      expect(await TEST_DATABASE_INSTANCE.t_backup.find({ account_id: ACCOUNT_WITH_STRIPE })).to.not.have.lengthOf(0);
+    };
+
+    beforeEach(async () => {
+      await TEST_DATABASE_INSTANCE.t_account.update(
+        { id: ACCOUNT_WITH_STRIPE },
+        { stripe_subscription_id: 'sub_paused', stripe_customer_id: 'cus_paused', status: 'paused' },
+      );
+    });
+
+    // an interceptor left unused by a failing test must not leak into the next ones; cleanAll()
+    // also wipes the persistent nocks of test/tasks/nock.js, so they are restored
+    afterEach(() => {
+      nock.cleanAll();
+      setupPersistentNocks();
+    });
+
+    it('should delete the account and cancel its paused subscription only', async function Test() {
+      this.timeout(5000);
+      const list = nockCustomerSubscriptions();
+      nockSubscription('paused');
+      // no interceptor for the canceled subscription: canceling it again would fail the deletion
+      const cancel = nockCancel(200, { id: 'sub_paused', status: 'canceled' });
+      await adminRequest('delete', `/admin/api/accounts/${ACCOUNT_WITH_STRIPE}`).expect(200);
+      expect(list.isDone()).to.equal(true);
+      expect(cancel.isDone()).to.equal(true);
+      expect(await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE })).to.equal(null);
+    });
+
+    it('should cancel a paused subscription listed on a later page', async function Test() {
+      this.timeout(5000);
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .get('/v1/subscriptions')
+        .query({ customer: 'cus_paused', status: 'all', limit: '100' })
+        .reply(200, { object: 'list', has_more: true, data: [{ id: 'sub_older', status: 'canceled' }] });
+      const secondPage = nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .get('/v1/subscriptions')
+        .query({ customer: 'cus_paused', status: 'all', limit: '100', starting_after: 'sub_older' })
+        .reply(200, { object: 'list', has_more: false, data: [{ id: 'sub_paused', status: 'paused' }] });
+      nockSubscription('paused');
+      const cancel = nockCancel(200, { id: 'sub_paused', status: 'canceled' });
+      await adminRequest('delete', `/admin/api/accounts/${ACCOUNT_WITH_STRIPE}`).expect(200);
+      expect(secondPage.isDone()).to.equal(true);
+      expect(cancel.isDone()).to.equal(true);
+      expect(await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE })).to.equal(null);
+    });
+
+    it('should leave the account untouched and cancel on the next attempt when Stripe fails', async function Test() {
+      this.timeout(5000);
+      nockCustomerSubscriptions();
+      nockSubscription('paused');
+      nockCancel(500, { error: { type: 'api_error', message: 'Stripe is down' } });
+      await adminRequest('delete', `/admin/api/accounts/${ACCOUNT_WITH_STRIPE}`).expect(500);
+      // canceled before the claim: the account is not claimed, nothing was removed
+      await expectAccountUntouched();
+
+      nockCustomerSubscriptions();
+      nockSubscription('paused');
+      const cancel = nockCancel(200, { id: 'sub_paused', status: 'canceled' });
+      await adminRequest('delete', `/admin/api/accounts/${ACCOUNT_WITH_STRIPE}`).expect(200);
+      expect(cancel.isDone()).to.equal(true);
+      expect(await TEST_DATABASE_INSTANCE.t_account.findOne({ id: ACCOUNT_WITH_STRIPE })).to.equal(null);
+    });
+
+    it('should keep the account of a customer who resumed the subscription since the list', async () => {
+      nockCustomerSubscriptions();
+      nockSubscription('active');
+      const cancel = nockCancel(200, { id: 'sub_paused', status: 'canceled' });
+      const response = await adminRequest('delete', `/admin/api/accounts/${ACCOUNT_WITH_STRIPE}`).expect(403);
+      expect(response.body).to.have.property('error_code', 'FORBIDDEN');
+      // the subscription the customer just paid for is not canceled
+      expect(cancel.isDone()).to.equal(false);
+      await expectAccountUntouched();
+    });
+
+    it('should keep the account of a customer who paid between the last read and the cancellation', async () => {
+      nockCustomerSubscriptions();
+      nockSubscription('paused');
+      // resuming invoiced the subscription: its latest invoice is not the one read before
+      const cancel = nockCancel(200, { id: 'sub_paused', status: 'canceled', latest_invoice: 'in_resume' });
+      const { telegramService } = TEST_SERVICES;
+      const originalSendAlert = telegramService.sendAlert;
+      const alerts = [];
+      telegramService.sendAlert = async (text) => alerts.push(text);
+      try {
+        await adminRequest('delete', `/admin/api/accounts/${ACCOUNT_WITH_STRIPE}`).expect(403);
+      } finally {
+        telegramService.sendAlert = originalSendAlert;
+      }
+      expect(cancel.isDone()).to.equal(true);
+      // the customer must be refunded: an alert says so, and the account is kept
+      expect(alerts.some((alert) => alert.includes('sub_paused') && alert.includes('refund'))).to.equal(true);
+      await expectAccountUntouched();
+    });
+
+    it('should keep the account of a customer who resumed the subscription after a failed attempt', async () => {
+      nockCustomerSubscriptions();
+      nockSubscription('paused');
+      nockCancel(500, { error: { type: 'api_error', message: 'Stripe is down' } });
+      await adminRequest('delete', `/admin/api/accounts/${ACCOUNT_WITH_STRIPE}`).expect(500);
+
+      // the customer resumes the subscription before the next attempt
+      nock('https://api.stripe.com:443', { encodedQueryParams: true })
+        .get('/v1/subscriptions')
+        .query({ customer: 'cus_paused', status: 'all', limit: '100' })
+        .reply(200, { object: 'list', data: [{ id: 'sub_paused', status: 'active' }] });
+      await adminRequest('delete', `/admin/api/accounts/${ACCOUNT_WITH_STRIPE}`).expect(403);
+      await expectAccountUntouched();
+    });
+  });
+
   it('should return 404 for an unknown account', async () => {
     await adminRequest('delete', '/admin/api/accounts/6b0e4a2e-6fd1-4bc5-9b73-8bd6a1a4f4d1').expect(404);
   });

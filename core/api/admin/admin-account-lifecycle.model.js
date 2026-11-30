@@ -6,6 +6,7 @@ const { NotFoundError, ValidationError } = require('../../common/error');
 const { adminLifecycleJobSchema } = require('../../common/schema');
 const { normalizeEmail } = require('../../common/normalize-email');
 const { readPositiveIntegerEnv } = require('../../common/env');
+const { getSubscriptionPeriodEnd } = require('../../service/stripe');
 const {
   buildAccountDeletionWarningScope,
   buildWelcomeReminderScope,
@@ -72,11 +73,6 @@ function sameInstant(a, b) {
  *   set when the subscription became past_due, and the retention policy counts from it),
  *   otherwise the end of the subscription on Stripe side, or now if Stripe has none.
  */
-function getSubscriptionPeriodEnd(subscription) {
-  // Recent Stripe API versions carry the period on the subscription items
-  return subscription.current_period_end || subscription.items?.data?.[0]?.current_period_end || null;
-}
-
 function computeAccessEnd(account, subscription, now) {
   if (ACTIVE_STATUSES.includes(subscription.status)) {
     const periodEnd = getSubscriptionPeriodEnd(subscription);
